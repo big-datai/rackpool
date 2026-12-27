@@ -1,0 +1,146 @@
+# rack
+
+Send tests and builds to whichever of your own computers has room, and get the output, exit code and files back.
+
+rack is one Python file with no dependencies. It needs SSH and git, and nothing runs in the background on the
+other machines. It was made for a desk with a few computers on it, where one is overloaded by
+coding agents while the others sit idle.
+
+```mermaid
+flowchart LR
+  A[Your computer] -->|1. ask CPU, memory, disk over SSH| W[Other machines]
+  A -->|2. git push your working tree as a commit| W
+  W -->|3. run the job in one free slot| J[Tests or build]
+  J -->|4. output, exit code, files| A
+```
+
+## What it does
+
+- **Uses the code you have now.** Uncommitted and new files go along. Your branch and index are not touched.
+- **Leaves ignored files at home.** `.env` and other git-ignored files are not sent unless a job names them.
+- **Keeps machines from overloading.** Each machine has a few job slots, held by kernel file locks, so a crash frees them.
+- **Queues named jobs.** `rack submit web-test` returns an id at once. Jobs wait their turn, by priority.
+- **Says what is wrong.** `rack why` lists stuck jobs, slow jobs and programs whose memory keeps growing. It stops nothing by itself.
+- **Works for coding agents.** The job, status and queue commands take `--json`, exit codes are stable, and there is an optional Claude Code hook.
+
+## Requirements
+
+| | Your computer | Other machines |
+|---|---|---|
+| System | macOS or Linux | macOS or Linux (Windows through WSL2, not tested) |
+| Needs | Python 3.9+, git, ssh, perl | an SSH server, git 2.28+, perl, and what your jobs use (node, Xcode, a JDK) |
+
+## Install
+
+```sh
+git clone https://github.com/big-datai/rackpool.git && cd rackpool
+mkdir -p ~/.local/bin && install -m755 rack ~/.local/bin/rack     # ~/.local/bin must be on your PATH
+```
+
+Turn on SSH on each other machine. Two helper scripts can do that and keep the machine awake. They only print
+what they would do until you add `--apply`:
+
+```sh
+./setup-worker.sh      # on a Mac: Remote Login on, no sleep. --undo turns sleep back on
+./setup-linux.sh       # on Linux: no sleep. Install the SSH server yourself: sudo apt install openssh-server
+```
+
+Then connect them from your computer. The script asks for each user name, installs your SSH key and adds the machine
+to `~/.config/rack/hosts`, a file with one SSH name per line:
+
+```sh
+./connect-workers.sh mini.local linux-box.local
+rack status
+```
+
+If the names in your `~/.ssh/config` already work without a password, write them into that file yourself and skip the script.
+
+## Run something
+
+```sh
+rack auto -- 'npm test'      # here if there is room, otherwise on the next machine in turn
+rack run -- 'make test'      # a clean checkout of HEAD on the machine with the most free CPU
+```
+
+`rack auto` runs the command here while CPU and memory are at or under 70%. Above that it sends the job to
+another machine and copies changed files back. If you edited the same lines in the meantime, nothing is
+overwritten and the result is saved as a patch. `RACK=off rack auto -- <command>` forces a local run, and an empty
+`.rack-local` file in the repo root keeps that repo local.
+
+If the repo has a `package-lock.json` and an installed `node_modules`, rack runs `npm ci` on the other machine once and
+again only when the lockfile changes. Other languages use what is installed on that machine.
+
+## Named jobs
+
+Put a `rack.json` in the root of your repo. There is a fuller one in [examples/rack.json](examples/rack.json).
+
+```json
+{"jobs": {"web-test": {"about": "all web tests", "on": ["linux", "mini"], "run": "npm test", "max": 30}}}
+```
+
+```sh
+rack where web-test          # is a machine free, how long is the queue
+rack submit web-test         # prints a job id at once
+rack wait <id>               # the job's exit code, or 99 if it is still going after --timeout seconds (150)
+rack logs <id>
+rack jobs --open
+rack priority <id> high
+rack cancel <id>
+```
+
+A job that already passed on exactly the same files in the last 24 hours is not run again unless you add `--again`.
+All settings are in [docs/jobs.md](docs/jobs.md).
+
+## The live page
+
+`rack ui` serves machines, jobs and logs at http://localhost:8790, on your computer only.
+
+![The live page: four machines with CPU, memory and disk, a warning that an urgent job waits behind a less urgent one, and a list of jobs](docs/live-page.png)
+
+*Example data.*
+
+To start it at login on a Mac:
+
+```sh
+cp examples/local.rack.ui.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.rack.ui.plist
+# remove: launchctl bootout gui/$(id -u)/local.rack.ui, then delete the file
+```
+
+## With coding agents
+
+`rack install` changes two files of Claude Code: it adds a hook to `~/.claude/settings.json` that sends test, build and
+lint commands through `rack auto`, and a short note to `~/.claude/CLAUDE.md`. The hook leaves deploys, git, migrations, dev
+servers and anything on localhost alone. `rack uninstall` removes both. Other agents can call the commands directly.
+
+## Limits
+
+- It moves whole jobs. One job can't be split over several machines.
+- rack trusts the exit code. If your test script skips tests and exits 0, rack calls that passed.
+- Your own command should not exit with 213 or 214. rack uses those for "no free slot" and "setup failed".
+- Slots limit the number of jobs, not the memory a job really uses.
+- An `xcodebuild` that rack did not start makes that Mac count as busy.
+- After a restart, a Mac with FileVault needs someone to log in before it can take jobs.
+- The other machines keep a copy of your code in `~/.rack`. Delete that folder to get the space back.
+
+Read [SECURITY.md](SECURITY.md) before you add a machine. The short version: only add machines you own and trust.
+
+## Alternatives
+
+[rr](https://github.com/rileyhilliard/rr) (Go, rsync) also sends commands to your own machines, is built for coding agents and formats
+test results. [Mainframer](https://github.com/Pozzoooo/mainframer) runs a build on one remote machine. rack differs in choosing a machine by its
+current load, sending code as git commits, and keeping a job queue with priorities. If you need caching of single build steps, look at Bazel or
+Gradle remote caches.
+
+## Development
+
+```sh
+python3 test_rack.py         # about 5 minutes; a fake ssh gives each test machine its own home folder
+```
+
+`./update-pool.sh` runs the tests and then installs the same version on every machine that has rack. `./link-pool.sh` lets
+other machines hand out jobs too.
+
+## License
+
+[MIT](LICENSE)

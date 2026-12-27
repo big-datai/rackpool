@@ -1,0 +1,27 @@
+{
+  "jobs": {
+    "web-test": {
+      "about": "all web tests",
+      "on": ["linux", "mini"],
+      "run": "npm test",
+      "max": 30
+    },
+    "android-build": {
+      "about": "debug build, the APK comes back",
+      "on": ["linux"],
+      "dir": "android",
+      "deps": [],
+      "run": "./gradlew assembleDebug",
+      "out": ["android/app/build/outputs/apk/debug"],
+      "disk": 20
+    },
+    "ios-test": {
+      "about": "unit tests in the simulator",
+      "on": ["air"],
+      "deps": [],
+      "params": ["DEVICE"],
+      "run": "xcodebuild test -scheme MyApp -destination \"platform=iOS Simulator,name=${DEVICE:-iPhone 17}\"",
+      "quiet": 20
+    }
+  }
+}

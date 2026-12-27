@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""rack - send tests and builds to whichever of your computers has room, over SSH. Stdlib only.
+
+  rack status              CPU / memory / power / disk for every host
+  rack pick                print the best eligible host
+  rack run -- <command>    run <command> against HEAD on the best host
+  rack where <name>        ask first: which machine would take it, is it free, how long is the queue
+  rack ui                  live page with machines, jobs and logs: http://localhost:8790
+  rack screen <machine>    open that machine's screen here (Screen Sharing, else NoMachine, else RDP)
+  rack submit <name>       start a named job from the repo's rack.json, get an id back at once
+  rack routes | jobs       what can be submitted | what is queued, running, done
+  rack wait|logs|cancel <id>
+  rack priority <id> high  low, normal or high; higher goes first in the queue
+  rack why                 why is it slow: jobs, top apps, stuck jobs, growing memory, per machine
+  rack log                 last 20 jobs and where they ran
+  rack auto -- <command>   run here, or in turn on the others above 70%:
+                           sends uncommitted work, brings changed files back
+  status, where, routes, submit, jobs, wait, logs, priority, cancel and why take --json
+  rack install|uninstall   route Claude Code's heavy commands through `rack auto`
+"""
+import argparse, concurrent.futures as cf, fcntl, hashlib, json, os, pathlib, re, shlex, shutil
+import signal, subprocess, sys, tempfile, threading, time, uuid
+
+HOSTS = pathlib.Path(os.environ.get("RACK_HOSTS", "~/.config/rack/hosts")).expanduser()
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+BUSY, SETUP_FAILED, NONE_FREE = 213, 214, 75
+
+# xcodebuild on a Mac that no rack job is an ancestor of: somebody runs it by hand or from another tool.
+# ~/.rack/run holds one file per running rack job, named after its process. Questions such as -version don't count.
+FOREIGN = r'''
+foreign() {
+  [ "$(uname)" = Darwin ] || return 0
+  for f in "$HOME"/.rack/run/*; do p=${f##*/}; [ "$p" = "*" ] || kill -0 "$p" 2>/dev/null || rm -f "$f"; done
+  own=$(ls "$HOME/.rack/run" 2>/dev/null | tr "\n" " ")
+  ps -A -o pid=,ppid=,pgid=,etime=,comm= | awk -v own=" $own" '
+    {up[$1]=$2; group[$1]=$3; if ($0 ~ /[\/ ]xcodebuild$/) age[$1]=$4}
+    END {for (p in age) {mine=0; for (q=p; q+0>1 && !mine; q=up[q]) if (index(own," " q " ") || index(own," " group[q] " ")) mine=1; if (!mine) print p, age[p]}}' |
+  while read -r p t; do
+    a=$(ps -o args= -p "$p") || continue
+    case " $a " in *" -version "*|*" -list "*|*" -showsdks "*|*" -showdestinations "*|*" -showBuildSettings "*) ;; *) echo "foreign $p $t" ;; esac
+  done
+}
+'''
+
+# macOS: top's first sample is meaningless, so take 3 and keep the last 2.
+PROBE = FOREIGN + r'''
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH LC_ALL=C
+if [ "$(uname)" = Darwin ]; then
+  echo "cores=$(sysctl -n hw.ncpu)"; echo "phys=$(sysctl -n hw.physicalcpu)"
+  total=$(($(sysctl -n hw.memsize) / 1048576))
+  # Same as Activity Monitor's "Memory Used": app + wired + compressed.
+  # memory_pressure's "free" looks healthy even on a Mac that is deep in swap.
+  used=$(vm_stat | awk -v p="$(sysctl -n vm.pagesize)" '{gsub("[.]","",$NF)}
+    /^Anonymous pages/ {u+=$NF} /^Pages purgeable/ {u-=$NF} /^Pages wired/ {u+=$NF}
+    /^Pages occupied by compressor/ {u+=$NF} END {printf "%d", u*p/1048576}')
+  echo "mem_total=$total"; echo "mem_free=$((total > used ? total - used : 0))"
+  if pmset -g batt | grep -q "Battery Power"; then echo ac=0; else echo ac=1; fi
+  echo "idle=$(top -l 3 -s 1 -n 0 | awk '/^CPU usage/ {gsub("%",""); print $7}' | tail -2 | sort -n | head -1)"
+else
+  echo "cores=$(getconf _NPROCESSORS_ONLN)"; echo "phys=$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
+  awk '/^MemTotal/ {printf "mem_total=%d\n",$2/1024} /^MemAvailable/ {printf "mem_free=%d\n",$2/1024}' /proc/meminfo
+  echo ac=1
+  s() { awk '/^cpu / {t=0; for(i=2;i<=9;i++) t+=$i; print t, $5+$6}' /proc/stat; }
+  a=$(s); sleep 1; b=$(s); sleep 1; c=$(s)
+  echo "idle=$(echo "$a $b $c" | awk '{x=100*($4-$2)/($3-$1+.001); y=100*($6-$4)/($5-$3+.001); print (x<y)?x:y}')"
+fi
+df -Pk "$HOME" | awk 'NR==2 {print "disk_free=" int($4/1024); print "disk_total=" int($2/1024)}'
+# pid, time since start, CPU %, memory KB, program: only those that matter
+ps -A -o pid=,etime=,pcpu=,rss=,comm= 2>/dev/null | awk '$4 > 51200 || $3 > 5 {$1=$1; print "proc " $0}'
+foreign
+'''
+
+# flock via perl on fd 9: the kernel frees the slot when this shell dies, so no
+# stale lockfiles. fd 3 is ssh's stdin: EOF means the caller is gone -> kill job.
+JOB = FOREIGN + r'''
+repo=$1 sha=$2 slots=$3 cmd=$4
+[ -z "$(foreign)" ] || exit 213
+root=$HOME/.rack; mkdir -p "$root/slots" "$root/work" "$root/run"
+i=0; got=
+while [ "$i" -lt "$slots" ]; do
+  exec 9>>"$root/slots/$i"
+  if perl -e 'use Fcntl ":flock"; open(F,">&=9") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)'; then got=1; break; fi
+  i=$((i + 1))
+done
+[ -n "$got" ] || exit 213
+git="git -C $root/repos/$repo"
+tmp=$(mktemp -d "$root/work/XXXXXX") || exit 1
+job= watch=
+cleanup() {
+  trap - EXIT TERM INT HUP; exec 2>/dev/null
+  [ -z "$job" ] || { kill -s TERM -- "-$job" 2>/dev/null; rm -f "$root/run/$job"; }
+  [ -z "$watch" ] || kill -s TERM -- "-$watch" 2>/dev/null
+  $git worktree remove --force "$tmp/src" >/dev/null 2>&1
+  rm -rf "$tmp"
+}
+trap cleanup EXIT; trap 'exit 143' TERM INT HUP
+$git worktree add --quiet --detach "$tmp/src" "$sha" || exit 1
+cd "$tmp/src" || exit 1
+exec 3<&0
+perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc "$cmd" </dev/null 3<&- 9>&- & job=$!; : >"$root/run/$job"
+perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >/dev/null 2>&1 9>&- & watch=$!
+wait "$job"; rc=$?
+exit "$rc"
+'''
+
+
+# Persistent per-slot checkout (slot lock makes it exclusive), so ignored files
+# such as node_modules survive between jobs. $0.. set by the login shell for PATH.
+AUTO = FOREIGN + r"""
+repo=$1 sha=$2 slots=$3 cmd=$4 id=$5 sub=$6 deps=$7 outs=$8 only=$9
+[ -z "$(foreign)" ] || exit 213
+root=$HOME/.rack; mkdir -p "$root/slots" "$root/ws" "$root/out" "$root/run"
+i=0; got=
+while [ "$i" -lt "$slots" ]; do
+  exec 9>>"$root/slots/$i"
+  if perl -e 'use Fcntl ":flock"; open(F,">&=9") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)'; then got=1; break; fi
+  i=$((i + 1))
+done
+[ -n "$got" ] || exit 213
+bare=$root/repos/$repo; ws=$root/ws/$repo-$i; mark=$root/out/$id.mark
+job= watch=
+cleanup() {
+  trap - EXIT TERM INT HUP; exec 2>/dev/null
+  [ -z "$job" ] || { kill -s TERM -- "-$job"; rm -f "$root/run/$job"; }
+  [ -z "$watch" ] || kill -s TERM -- "-$watch"
+  rm -f "$mark"
+}
+trap cleanup EXIT; trap 'exit 143' TERM INT HUP
+[ -e "$ws/.git" ] || { git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
+cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq || exit 214
+ws=$(pwd -P); echo "RACKWS=$ws" >&2
+exec 3<&0
+INNER='
+mark=$1 sub=$2 cmd=$3; shift 3
+for d in "$@"; do
+  want=$( (cat "$d/package-lock.json"; node -v; uname -m) | cksum)
+  [ "$(cat "$d/node_modules/.rack-stamp" 2>/dev/null)" = "$want" ] && continue
+  echo "rack: installing dependencies in $d (first use or lockfile changed)" >&2
+  (cd "$d" && npm ci --no-audit --no-fund) >"$mark.log" 2>&1 || { tail -20 "$mark.log" >&2; exit 214; }
+  mkdir -p "$d/node_modules"; echo "$want" >"$d/node_modules/.rack-stamp"
+done
+rm -f "$mark.log"; : >"$mark"; sleep 0.05; cd "$sub" || exit 214
+exec "${SHELL:-/bin/sh}" -c "$cmd"'
+eval "set -- $deps"
+perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc 'exec "$@"' rack sh -c "$INNER" rack "$mark" "$sub" "$cmd" "$@" </dev/null 3<&- 9>&- & job=$!; : >"$root/run/$job"
+perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >/dev/null 2>&1 9>&- & watch=$!
+wait "$job"; rc=$?
+[ -e "$mark" ] || exit "$rc"
+cd "$ws"
+# 1) tracked + new files come back as a commit, 2) ignored build/test output as a tar
+git add -A && tree=$(git write-tree) && out=$(GIT_AUTHOR_NAME=rack GIT_AUTHOR_EMAIL=rack@local GIT_COMMITTER_NAME=rack GIT_COMMITTER_EMAIL=rack@local git commit-tree "$tree" -p "$sha" -m out) && git update-ref "refs/rack/out/$id" "$out"
+eval "set -- $outs"
+{ [ -n "$only" ] || find . \( -name node_modules -o -name .git -o -path '*/.next/cache' \) -prune -o -type d \( -name dist -o -name build -o -name out -o -name coverage -o -name test-results -o -name playwright-report -o -name .next \) -print
+  for o in "$@"; do echo "$o"; done; } | while IFS= read -r p; do
+  find "$p" \( -name node_modules -o -path '*/.next/cache' \) -prune -o -type f -newer "$mark" -print; done 2>/dev/null |
+  sort -u | git check-ignore --stdin >"$root/out/$id.list" 2>/dev/null
+[ ! -s "$root/out/$id.list" ] || tar -cf "$root/out/$id.tar" -T "$root/out/$id.list"
+rm -f "$root/out/$id.list"
+exit "$rc"
+"""
+
+
+def remote(script, *args):
+    return shlex.join(["sh", "-c", script, "rack", *map(str, args)])
+
+
+def seconds(t):
+    """ps etime: [[days-]hours:]minutes:seconds"""
+    days, _, rest = t.rpartition("-"); v = 0
+    for x in rest.split(":"): v = v * 60 + int(x)
+    return v + int(days or 0) * 86400
+
+
+def parse(text):
+    kv = dict(l.split("=", 1) for l in text.splitlines() if "=" in l and not l.startswith("proc ")); procs = []
+    foreign = [{"pid": int(f[1]), "age": seconds(f[2])} for l in text.splitlines() if (f := l.split()) and f[0] == "foreign" and len(f) == 3]
+    for l in text.splitlines():
+        f = l.split(None, 5)
+        if len(f) == 6 and f[0] == "proc":
+            app = re.search(r"([^/]+)\.app/", f[5])  # helpers count as their app
+            try: procs.append({"pid": int(f[1]), "age": seconds(f[2]), "cpu": float(f[3]), "mb": int(f[4]) // 1024, "app": app.group(1) if app else os.path.basename(f[5])})
+            except ValueError: continue
+    return {"phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
+            "mem_free": int(kv["mem_free"]), "ac": kv["ac"] == "1",
+            "idle": float(kv["idle"]), "disk_free": int(kv["disk_free"])}
+
+
+def probe(host):
+    try:
+        p = subprocess.run([*SSH, host, remote(PROBE)], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=25)
+        if p.returncode:
+            err = (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+            return {"host": host, "error": err}
+        return {"host": host, **parse(p.stdout)}
+    except subprocess.TimeoutExpired:
+        return {"host": host, "error": "probe timed out"}
+    except (KeyError, ValueError) as e:
+        return {"host": host, "error": f"unreadable probe output: {e!r}"}
+
+
+def by_hand(n):
+    """Reason text when an xcodebuild runs there that rack did not start; rack stays off that Mac until it ends."""
+    x = n.get("foreign")
+    return f"xcodebuild not started by rack is running there, {span(max(p['age'] for p in x))} (process {', '.join(str(p['pid']) for p in x)})" if x else None
+
+
+def why_not(n, a):
+    if "error" in n: return n["error"]
+    if by_hand(n): return by_hand(n)
+    if not n["ac"]: return "on battery"
+    if n["idle"] < a.min_idle: return f"CPU idle < {a.min_idle:g}%"
+    if n["mem_free"] < a.mem * 1024: return f"free memory < {a.mem:g} GB"
+    if n["disk_free"] < a.disk * 1024: return f"free disk < {a.disk:g} GB"
+    return None
+
+
+def rank(nodes, a):
+    ok = [n for n in nodes if why_not(n, a) is None]
+    return sorted(ok, key=lambda n: (-n["idle"] * n["cores"], -n["mem_free"]))
+
+
+def slots(n, a):
+    return max(1, min(int(n["mem_total"] / 1024 // a.mem), n["cores"] // 4))
+
+
+def survey():
+    try:
+        hosts = [h for l in HOSTS.read_text().splitlines() if (h := l.split("#")[0].strip())]
+    except FileNotFoundError:
+        sys.exit(f"rack: no host file at {HOSTS}; put one SSH alias per line in it")
+    if not hosts: sys.exit(f"rack: {HOSTS} lists no hosts")
+    if any(h.startswith("-") or " " in h for h in hosts): sys.exit("rack: bad host name")
+    with cf.ThreadPoolExecutor(len(hosts)) as ex:
+        return list(ex.map(probe, hosts))
+
+
+def git(*args):
+    p = subprocess.run(["git", *args], capture_output=True, text=True)
+    if p.returncode: sys.exit("rack: " + p.stderr.strip())
+    return p.stdout.strip()
+
+
+def ship(host, repo, sha):
+    # made aside and moved into place, so two first jobs at the same moment can't trip over each other;
+    # the second move lands inside the finished repo and is removed
+    init = ('r=$HOME/.rack/repos; d=$r/$1; [ -f "$d/HEAD" ] && exit 0; mkdir -p "$r" && n=$(mktemp -d "$r/new.XXXXXX") && git init -q --bare "$n" || exit 1; '
+            'mv "$n" "$d" 2>/dev/null; rm -rf "$n" "$d/${n##*/}"; [ -f "$d/HEAD" ]')
+    if subprocess.run([*SSH, host, remote(init, repo)], stdin=subprocess.DEVNULL).returncode:
+        return False
+    env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
+    for i in range(8):
+        p = subprocess.run(["git", "push", "--quiet", "--no-verify", f"{host}:.rack/repos/{repo}", f"{sha}:refs/rack/{sha}"], env=env, capture_output=True, text=True)
+        if not p.returncode: return True
+        # another job is sending the same commit, or creating the folder, right now: a moment later it is there already
+        if not re.search(r"cannot lock ref|failed to update ref|reference already exists|does not appear to be a git repository|not a git repository", p.stderr): break
+        time.sleep(.3 * (i + 1))
+    sys.stderr.write(p.stderr); return False
+
+
+def run(a):
+    command = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not command: sys.exit("rack: nothing to run")
+    cmd = command[0] if len(command) == 1 else shlex.join(command)
+    sha, top = git("rev-parse", "--verify", a.ref + "^{commit}"), git("rev-parse", "--show-toplevel")
+    if git("status", "--porcelain"):
+        print("rack: WARNING uncommitted changes are NOT included", file=sys.stderr)
+    repo = f"{hashlib.sha256(top.encode()).hexdigest()[:12]}.git"
+    for n in rank(survey(), a):
+        if not ship(n["host"], repo, sha):
+            print(f"rack: could not send code to {n['host']}, trying next", file=sys.stderr); continue
+        print(f"rack: {sha[:10]} on {n['host']}", file=sys.stderr, flush=True)
+        p = subprocess.Popen([*SSH, n["host"], remote(JOB, repo, sha, slots(n, a), cmd)],
+                             stdin=subprocess.PIPE)
+        try:
+            rc = p.wait()
+        except KeyboardInterrupt:
+            p.stdin.close()
+            try: p.wait(5)
+            except subprocess.TimeoutExpired: p.kill()
+            return 130
+        if rc != BUSY: return rc
+        print(f"rack: {n['host']} has no free slot, trying next", file=sys.stderr)
+    print("rack: no eligible host (see: rack status)", file=sys.stderr)
+    return NONE_FREE
+
+
+def used(n):
+    return 100 - n["idle"], 100 * (1 - n["mem_free"] / n["mem_total"])
+
+
+def too_busy(n, a, local=False):
+    if "error" in n: return n["error"]
+    if by_hand(n): return by_hand(n)
+    cpu, mem = used(n)
+    if cpu >= a.busy: return f"CPU {cpu:.0f}% used"
+    if mem >= a.busy: return f"memory {mem:.0f}% used"
+    if local: return "asked for another machine" if getattr(a, "remote", False) else None
+    if not n["ac"]: return "on battery"
+    return f"free disk < {a.disk:g} GB" if n["disk_free"] < a.disk * 1024 else None
+
+
+def probe_local():
+    p = subprocess.run(["sh", "-c", PROBE], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try: return {"host": "this machine", **parse(p.stdout)}
+    except (KeyError, ValueError) as e: return {"host": "this machine", "error": repr(e)}
+
+
+def local_slot(n, a):
+    """Same lock files as jobs sent here by other machines, so together they can't overload it."""
+    d = pathlib.Path.home() / ".rack/slots"; d.mkdir(parents=True, exist_ok=True)
+    for i in range(slots(n, a) if "error" not in n else 1):
+        f = open(d / str(i), "a")
+        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return f
+        except BlockingIOError: f.close()
+    return None
+
+
+LOG = pathlib.Path.home() / ".rack/log.tsv"
+
+
+def record(host, start, rc, cmd):
+    try:
+        LOG.parent.mkdir(exist_ok=True)
+        shown = re.sub(r"\b([A-Za-z_]\w*)=\S+", r"\1=...", cmd).replace("\n", " ").replace("\t", " ")[:160]
+        with open(os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+            f.write(f"{time.strftime('%m-%d %H:%M:%S')}\t{host}\t{time.time() - start:.0f}s\texit {rc}\t{os.path.basename(os.getcwd())}\t{shown}\n")
+    except OSError: pass
+    return rc
+
+
+def log(a):
+    print("".join(LOG.read_text().splitlines(True)[-20:]) if LOG.exists() else "no jobs yet"); return 0
+
+
+def take_turns(nodes):
+    """Round robin: start after the machine that got the previous job. Shared by all sessions here."""
+    nodes = sorted(nodes, key=lambda n: n["host"])
+    f = LOG.parent / "last"; LOG.parent.mkdir(exist_ok=True)
+    with open(f, "a+") as h:
+        fcntl.flock(h, fcntl.LOCK_EX); h.seek(0); last = h.read().strip()
+        order = [n for n in nodes if n["host"] > last] + [n for n in nodes if n["host"] <= last]
+        if order: h.seek(0); h.truncate(); h.write(order[0]["host"])
+    return order
+
+
+def say(msg): print(f"rack: {msg}", file=sys.stderr, flush=True)
+
+
+def run_local(cmd):
+    p = subprocess.Popen([os.environ.get("SHELL", "/bin/sh"), "-c", cmd], start_new_session=True,
+                         env={**os.environ, "RACK": "off"})
+    mark = pathlib.Path.home() / ".rack/run" / str(p.pid)
+    if os.environ.get("RACK") != "off": mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()  # RACK=off = by hand
+    try: rc = p.wait()
+    except KeyboardInterrupt:
+        os.killpg(p.pid, signal.SIGTERM); return 130
+    finally:
+        try: mark.unlink()
+        except FileNotFoundError: pass
+    return rc if rc >= 0 else 128 - rc
+
+
+def snapshot(top, send=()):
+    """Commit the working tree (including untracked, not ignored) without touching index or HEAD."""
+    who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "rack"), ("EMAIL", "rack@local"))}
+    with tempfile.TemporaryDirectory() as t:
+        idx = pathlib.Path(t, "index"); real = pathlib.Path(top, git("-C", top, "rev-parse", "--git-path", "index"))
+        if real.exists(): shutil.copy2(real, idx)
+        env = {**os.environ, **who, "GIT_INDEX_FILE": str(idx)}
+        def g(*c): return subprocess.run(["git", "-C", top, *c], env=env, check=True, capture_output=True, text=True).stdout.strip()
+        g("add", "-A")
+        for p in send: g("add", "-f", "--", os.path.relpath(os.path.realpath(p), os.path.realpath(top)))
+        return g("commit-tree", g("write-tree"), "-p", "HEAD", "-m", "rack snapshot")
+
+
+def dep_dirs(top):
+    """Lockfile folders that are installed here, so the worker installs the same ones."""
+    locks = git("-C", top, "ls-files", "-z", "--", "package-lock.json", "**/package-lock.json").split("\0")
+    dirs = [os.path.dirname(l) or "." for l in locks if l]
+    return [d for d in dirs if os.path.isdir(os.path.join(top, d, "node_modules"))]
+
+
+def fetch_back(host, repo, sha, id_, top, tree=True):
+    env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
+    ref, ok = f"refs/rack/out/{id_}", True
+    f = argparse.Namespace(returncode=0) if not tree else subprocess.run(["git", "-C", top, "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                        f"{host}:.rack/repos/{repo}", f"{ref}:{ref}"], env=env)
+    if not tree: pass
+    elif f.returncode: say("could not fetch changed files back"); ok = False
+    else:
+        patch = subprocess.run(["git", "-C", top, "diff", "--binary", "--no-ext-diff", "--no-textconv", sha, ref], capture_output=True).stdout
+        if patch and subprocess.run(["git", "-C", top, "apply", "--whitespace=nowarn"], input=patch).returncode:
+            d = pathlib.Path(top, git("-C", top, "rev-parse", "--git-path", "rack")); d.mkdir(exist_ok=True)
+            (d / f"{id_}.patch").write_bytes(patch); ok = False
+            say(f"files changed here meanwhile; nothing overwritten, results saved in {d}/{id_}.patch")
+        elif patch: say("changed files copied back")
+        subprocess.run(["git", "-C", top, "update-ref", "-d", ref])
+    get = ('o=$HOME/.rack/out/$1.tar; [ ! -f "$o" ] || cat "$o"; rm -f "$o"; '
+           'git -C "$HOME/.rack/repos/$2" update-ref -d "refs/rack/out/$1"')
+    p = subprocess.Popen([*SSH, host, remote(get, id_, repo)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    head = p.stdout.read(512)
+    if head:
+        t = subprocess.Popen(["tar", "-xf", "-", "-C", top], stdin=subprocess.PIPE)
+        t.stdin.write(head); shutil.copyfileobj(p.stdout, t.stdin); t.stdin.close()
+        if t.wait(): say("could not unpack build output"); ok = False
+        else: say("build/test output copied back")
+    p.wait()
+    return ok
+
+
+setup_failed = {}
+
+
+def run_remote(n, a, repo, sha, cmd, top, sub, deps):
+    id_ = uuid.uuid4().hex[:12]; ws = [None]
+    p = subprocess.Popen([*SSH, n["host"], remote(AUTO, repo, sha, slots(n, a), cmd, id_, sub, shlex.join(deps), shlex.join(a.out), "only" if a.only_out else "")],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    known = threading.Event()
+    def pump(src, dst, err):
+        for line in src:
+            if err and line.startswith(b"RACKWS="): ws[0] = line[7:].strip(); known.set(); continue
+            if not err: known.wait(5)
+            if ws[0]: line = line.replace(ws[0], top.encode())  # show this machine's paths
+            try: dst.write(line); dst.flush()
+            except BrokenPipeError: pass
+    ts = [threading.Thread(target=pump, args=x, daemon=True) for x in ((p.stdout, sys.stdout.buffer, False), (p.stderr, sys.stderr.buffer, True))]
+    for t in ts: t.start()
+    try: rc = p.wait()
+    except KeyboardInterrupt:
+        p.stdin.close()
+        try: p.wait(5)
+        except subprocess.TimeoutExpired: p.kill()
+        return 130
+    for t in ts: t.join(5)
+    if rc == SETUP_FAILED: setup_failed[n["host"]] = 1
+    if rc in (BUSY, SETUP_FAILED) or not ws[0]: return None
+    if rc == 255: say(f"lost {n['host']} mid-job; not rerun automatically"); return rc
+    ok = fetch_back(n["host"], repo, sha, id_, top, tree=not a.only_out)
+    if rc: say(f"failed on {n['host']} (exit {rc}). If it looks machine-specific (.env, local services), retry with RACK=off")
+    return rc if ok else (rc or 74)
+
+
+def auto(a):
+    command = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not command: sys.exit("rack: nothing to run")
+    cmd = command[0] if len(command) == 1 else shlex.join(command)
+    if os.environ.get("RACK") == "off": return run_local(cmd)
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    shippable = bool(top) and not os.path.exists(os.path.join(top, ".rack-local")) and HOSTS.exists() and \
+        subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode == 0
+    a.on = [h for x in a.on or [] for h in x.split(",")]
+    if a.on:
+        if not shippable: sys.exit("rack: --on needs a git repo with a commit (and no .rack-local)")
+        a.remote = True
+    broken = {}; sha, deadline, skip, told = None, time.time() + a.wait, set(), False
+    while True:
+        me = {"host": "this machine", "error": "pinned"} if a.on else probe_local()
+        why = too_busy(me, a, local=True); start = time.time()
+        def here(note=None):
+            lock = local_slot(me, a)
+            if not lock: return None
+            with lock: return record("here", start, run_local(cmd), cmd)
+        roomy = not a.on and "error" in me or (not why and max(used(me)) <= a.near)
+        if roomy and (rc := here()) is not None: return rc
+        nodes = [n for n in survey() if n["host"] not in skip and (not a.on or n["host"] in a.on)] if shippable else []
+        ready = [n for n in nodes if not too_busy(n, a)]
+        if a.on and older_waiting(a.on): ready = []
+        for n in take_turns(ready):
+            if sha is None:
+                sha = a.sha or snapshot(top, a.send)
+                common = os.path.realpath(os.path.join(os.getcwd(), git("rev-parse", "--git-common-dir")))
+                repo = hashlib.sha256(common.encode()).hexdigest()[:12] + ".git"  # worktrees share one copy
+                sub, deps = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top)), [] if a.no_deps else a.deps or dep_dirs(top)
+            if not ship(n["host"], repo, sha): skip.add(n["host"]); say(f"could not send code to {n['host']}"); continue
+            say(f"running on {n['host']}"); job_state(state="running", host=n["host"], started=time.time())
+            rc = run_remote(n, a, repo, sha, cmd, top, sub, deps)
+            if rc is not None: return record(n["host"], start, rc, cmd)
+            say(f"{n['host']} could not take the job"); job_state(state="queued", host=None)
+            broken[n["host"]] = broken.get(n["host"], 0) + (setup_failed.pop(n["host"], 0))
+            if a.on and broken[n["host"]] >= 2: say("setting up the job failed twice; giving up (see above)"); return 1
+        if not why and not a.on and (rc := here()) is not None: return rc  # over 70% but nobody else can: still OK here
+        why = why or "all job slots here are taken"
+        if a.on:
+            if not nodes and not told: say(f"{' / '.join(a.on)} is not a known machine or refused the code"); told = True
+            if not told: say(f"waiting for {' or '.join(a.on)}: {too_busy(nodes[0], a) or 'busy with earlier jobs'}"); told = True
+            if time.time() >= deadline:
+                say(f"{' / '.join(a.on)} did not take the job; nothing was run"); return NONE_FREE
+            time.sleep(min(8, max(0, deadline - time.time()))); continue
+        if not shippable or time.time() >= deadline:
+            say(f"{why}, and no other machine is free; running here anyway")
+            return record("here (all busy)", start, run_local(cmd), cmd)
+        if not told: say(f"{why}, and no other machine is free; waiting up to {a.wait:g}s"); told = True
+        time.sleep(min(8, max(0, deadline - time.time())))
+
+
+HEAVY = re.compile(r"""^(?:[A-Z_][A-Z0-9_]*=[^\s$`]+\s+)*(?:time\s+|npx\s+|uv\s+run\s+)?(?:
+  (?:npm|pnpm|yarn|bun)(?:\s+(?:--prefix[\s=]\S+|--silent|-s))*(?:\s+run)?\s+(?:test|build|lint|typecheck|type-check|check|unit)(?::[\w:-]+)?(?=\s|$)
+  |vitest\s+run\b|jest\b|tsc\b|eslint\b|next\s+build\b|vite\s+build\b|node\s+--test\b
+  |(?:python3?\s+-m\s+)?pytest\b|cargo\s+(?:test|build|clippy|check)\b|go\s+(?:test|build|vet)\b)""", re.X)
+LOCAL_ONLY = re.compile(r"""/Users/|/Volumes/|/tmp/|/var/|~/|\$HOME|localhost|127\.0\.0\.1|--watch|\bdev\b|deploy|emulator|migrat
+  |:live|:local|:system|e2e|playwright|\brm\b|\bgit\b|gcloud|firebase|docker|\bkill|\bcurl\b|\bssh\b|--prod|--ui\b
+  |RACK=off|\brack\b|(?<![&>])&\s*$""".replace("\n  ", ""))
+LEAD_CD = re.compile(r"""^\s*(cd\s+(?:"[^"$`]+"|'[^']+'|[^\s;&|$`]+)\s*&&\s*)?(.*?)\s*$""", re.S)
+
+
+def rewrite(cmd):
+    lead, rest = LEAD_CD.match(cmd).groups()
+    if not HEAVY.match(rest) or LOCAL_ONLY.search(rest): return None
+    return f"{lead or ''}{shlex.quote(os.path.abspath(__file__))} auto -- {shlex.quote(rest)}"
+
+
+def hook(a):
+    """PreToolUse: swap the command, leave the permission decision to Claude Code."""
+    try: tool = json.load(sys.stdin)["tool_input"]; new = rewrite(tool["command"])
+    except Exception: return 0  # never break a session
+    if new:
+        tool = {**tool, "command": new, "timeout": max(tool.get("timeout") or 0, 600000)}
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": tool}}))
+    return 0
+
+
+NOTE = """<!-- rack:start -->
+## Running heavy commands
+This computer is part of a pool that acts as one machine. Run tests, builds, lint and type checks as `rack auto -- '<command>'`
+from the project folder. It picks the machine (you need not care which), includes
+uncommitted changes, and copies changed files back. Treat its output and exit code as a local run.
+If the repo has a rack.json, use its named jobs instead: `rack routes`, `rack where <job>`, `rack submit <job>`
+(prints an id), then `rack wait <id>` / `rack logs <id>`. Never choose a machine yourself.
+Keep these local (no rack): deploys, git, migrations, dev servers, emulators, e2e, anything using localhost or .env.
+If a remote failure looks machine-specific, rerun once with `RACK=off` in front.
+<!-- rack:end -->
+"""
+
+
+def install(a, on=True):
+    base = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")).expanduser(); base.mkdir(exist_ok=True)
+    sp, md, me = base / "settings.json", base / "CLAUDE.md", os.path.abspath(__file__)
+    cfg = json.loads(sp.read_text()) if sp.exists() else {}
+    if sp.exists(): shutil.copy2(sp, base / "settings.json.before-rack")
+    hooks = cfg.setdefault("hooks", {}); pre = hooks.get("PreToolUse", [])
+    pre = [e for e in pre if not any(h.get("command", "").endswith("rack hook") for h in e.get("hooks", []))]
+    if on: pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": f"{shlex.quote(me)} hook", "timeout": 10}]})
+    if pre: hooks["PreToolUse"] = pre
+    else: hooks.pop("PreToolUse", None)
+    if not hooks: cfg.pop("hooks")
+    sp.write_text(json.dumps(cfg, indent=2) + "\n")
+    text = re.sub(r"\n*<!-- rack:start -->.*?<!-- rack:end -->\n", "", md.read_text() if md.exists() else "", flags=re.S)
+    if on: text = (text.rstrip() + "\n\n" if text.strip() else "") + NOTE
+    if on or md.exists(): md.write_text(text)
+    print(("on" if on else "off") + f": {sp} and {md}")
+    return 0
+
+
+# ---- job manager: named jobs, one folder per job, no daemon -------------------------------
+JOBS = pathlib.Path.home() / ".rack/jobs"
+OPEN = ("queued", "running")
+
+
+def load(d):
+    try: j = json.loads((d / "job.json").read_text())
+    except (OSError, ValueError): return None
+    if j["state"] in OPEN and j.get("pid"):
+        try: os.kill(j["pid"], 0)
+        except ProcessLookupError: j["state"] = "lost"
+        except PermissionError: pass
+    return j
+
+
+def store(d, **kv):
+    with open(d / "lock", "a") as l:
+        fcntl.flock(l, fcntl.LOCK_EX)
+        j = json.loads((d / "job.json").read_text()) if (d / "job.json").exists() else {}
+        j.update(kv); (d / "tmp").write_text(json.dumps(j)); (d / "tmp").replace(d / "job.json")
+
+
+def job_state(**kv):
+    if os.environ.get("RACK_JOB"): store(pathlib.Path(os.environ["RACK_JOB"]), **kv)
+
+
+def all_jobs(): return [j for d in sorted(JOBS.glob("*")) if (j := load(d))] if JOBS.exists() else []
+
+
+PRIO = {"low": 0, "normal": 1, "high": 2}
+
+
+def turn(j): return -PRIO.get(j.get("prio"), 1), j["id"]
+
+
+def older_waiting(on):
+    """Higher priority first, then first come, first served, among jobs that want the same machine."""
+    js = all_jobs(); me = os.path.basename(os.environ.get("RACK_JOB", "~"))
+    mine = next((turn(j) for j in js if j["id"] == me), (-1, me))
+    return any(j["state"] == "queued" and turn(j) < mine and set(j["on"]) & set(on) for j in js)
+
+
+def apps(n, top=5):
+    """Programs on one machine, helpers added to their app, biggest memory first; always with the hottest one."""
+    by = {}
+    for p in n.get("procs", []):
+        if p["app"] in ("top", "ps"): continue  # our own measuring
+        x = by.setdefault(p["app"], {"app": p["app"], "mb": 0, "cpu": 0.0, "age": 0}); x["mb"] += p["mb"]; x["cpu"] += p["cpu"]; x["age"] = max(x["age"], p["age"])
+    big = sorted(by.values(), key=lambda x: -x["mb"]); hot = sorted(by.values(), key=lambda x: -x["cpu"])[:2]
+    return big[:top] + [x for x in hot if x not in big[:top] and x["cpu"] > 20]
+
+
+def span(s): return f"{s / 86400:.0f} d" if s > 172800 else f"{s / 3600:.0f} h" if s > 7200 else f"{s / 60:.0f} min"
+
+
+SAMPLES = pathlib.Path.home() / ".rack/samples.json"
+TOOLS = re.compile(r"^(node|java|python[\d.]*|xcodebuild|swift-frontend|clang|qemu-system.*|gradle.*|chrome-headless.*|esbuild|ruby|deno|bun)$", re.I)
+
+
+def sample(nodes):
+    """Remember each big process at most every 4 minutes, for 12 hours: growth over time is what shows a leak."""
+    SAMPLES.parent.mkdir(exist_ok=True)
+    with open(SAMPLES, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX); f.seek(0)
+        try: hist = json.loads(f.read() or "[]")
+        except ValueError: hist = []
+        now = time.time()
+        if not hist or now - hist[-1]["t"] > 240:
+            hist = [h for h in hist if h["t"] > now - 43200] + [{"t": now, "m": {n["host"]: {f"{p['pid']} {p['app']}": [p["mb"], round(p["cpu"])] for p in n["procs"]} for n in nodes if "procs" in n}}]
+            f.seek(0); f.truncate(); f.write(json.dumps(hist))
+    return hist
+
+
+def suspects(nodes, js, hist, now=None):
+    """What an agent should look at. Nothing is stopped here: the agent decides."""
+    now = now or time.time(); out = []
+    def add(host, kind, what, do, job=None): out.append({"host": host, "kind": kind, "what": what, "do": do, "job": job})
+    live = [j for j in js if j["state"] in OPEN and not j.get("from")]
+    for j in live:
+        name = f"{j['name']} ({j['id']}, {j.get('prio') or 'normal'} priority, by {j['by']})"; stop = f"rack logs {j['id']}, then rack cancel {j['id']} if it hangs"
+        if j["state"] == "queued":
+            low = [k for k in live if k["state"] == "running" and k.get("host") in j["on"] and turn(k)[0] > turn(j)[0]]
+            if low: add(low[0]["host"], "priority", f"{name} waits behind lower-priority {low[0]['name']}", f"rack cancel {low[0]['id']} if this one is more urgent", j["id"])
+            elif now - j["submitted"] > 1800: add("/".join(j["on"]), "waiting", f"{name} has waited {span(now - j['submitted'])}", "rack why shows what holds the machine", j["id"])
+            continue
+        ran = now - (j.get("started") or j["submitted"]); past = sorted(k["ended"] - k["started"] for k in js if k["name"] == j["name"] and k["state"] == "passed" and k.get("started") and k.get("ended"))
+        usual = past[len(past) // 2] if past else None; limit = j["max"] * 60 if j.get("max") else max(600, 3 * usual) if usual else 7200
+        try: quiet = now - max((JOBS / j["id"] / "log").stat().st_mtime, j.get("started") or 0)
+        except OSError: quiet = 0
+        if quiet > 60 * (j.get("quiet") or 15): add(j["host"], "stuck", f"{name}: no output for {span(quiet)}", stop, j["id"])
+        elif ran > limit: add(j["host"], "slow", f"{name}: running {span(ran)}" + (f", usually {span(usual)}" if usual else ""), stop, j["id"])
+    for n in nodes:
+        busy_job = any(j["state"] == "running" and j.get("host") == n["host"] for j in live)
+        for p in n.get("procs", []):
+            key = f"{p['pid']} {p['app']}"; past = [(h["t"], *h["m"][n["host"]][key]) for h in hist if key in h["m"].get(n["host"], {})]
+            tell = f"{p['app']} (process {p['pid']}, {p['mb'] / 1024:.1f} GB)"
+            if len(past) >= 5 and past[-1][0] - past[0][0] >= 1800:
+                mb = [x[1] for x in past]; up = sum(b >= a for a, b in zip(mb, mb[1:])) / (len(mb) - 1)
+                if p["mb"] - mb[0] > 500 and p["mb"] > 1.5 * mb[0] and up >= .8: add(n["host"], "leak", f"{tell}: memory grew from {mb[0] / 1024:.1f} GB in {span(now - past[0][0])}", "ask the owner before closing it"); continue
+                last = [x for x in past if x[0] > now - 2400]
+                if len(last) >= 5 and min(x[2] for x in last) > 80 and not busy_job: add(n["host"], "hot", f"{tell}: over 80% of a core for {span(now - last[0][0])}", "ask the owner before closing it"); continue
+            if TOOLS.match(p["app"]) and p["age"] > 21600 and (p["mb"] > 1000 or p["cpu"] > 50): add(n["host"], "old", f"{tell}: running for {span(p['age'])}", "maybe left over; ask the owner before closing it")
+    return out
+
+
+def machines(a):
+    with cf.ThreadPoolExecutor(1) as ex:
+        me = ex.submit(probe_local); rest = survey() if HOSTS.exists() else []
+        return [me.result(), *rest]
+
+
+def reason(j):
+    """One line on why a finished job did not pass: the last thing it said itself."""
+    if j["state"] == "lost": return "its process on this machine is gone (restart or crash)"
+    if j["state"] != "failed": return ""
+    try: text = (JOBS / j["id"] / "log").read_bytes()[-8000:].decode(errors="replace").splitlines()
+    except OSError: return ""
+    own = [l.strip() for l in text if l.strip() and not l.startswith("rack: ")]
+    return (own or [l[6:] for l in text if l.startswith("rack: ")] or ["no output"])[-1][:140]
+
+
+def why(a):
+    nodes = machines(a); js = all_jobs(); odd = suspects(nodes, js, sample(nodes))
+    if getattr(a, "json", False): print(json.dumps({"machines": [{**{k: v for k, v in n.items() if k != "procs"}, "busy": by_hand(n), "apps": apps(n)} for n in nodes], "attention": odd})); return 0
+    for n in nodes:
+        if "error" in n: print(f"{n['host']}: offline ({n['error']})\n"); continue
+        cpu, mem = used(n); here = [j for j in js if j["state"] == "running" and (j.get("host") == n["host"])]
+        print(f"{n['host']}: {'BUSY' if by_hand(n) or max(cpu, mem) > a.near else 'ok'}, CPU {cpu:.0f}% of {n['phys']} cores ({n['cores']} threads), "
+              f"memory {(n['mem_total'] - n['mem_free']) / 1024:.1f} of {n['mem_total'] / 1024:.0f} GB, disk {n['disk_free'] / 1024:.0f} GB free of {n['disk_total'] / 1024:.0f}")
+        for j in sorted(here, key=turn): print(f"  job   {j['name']}, {j.get('prio') or 'normal'} priority, {span(time.time() - j['started'])}, by {j['by']} ({j['id']})")
+        if by_hand(n): print(f"  hand  {by_hand(n)}")
+        for x in apps(n): print(f"  app   {x['app']:<28.28}{x['mb'] / 1024:>5.1f} GB{x['cpu']:>6.0f}% of a core")
+        if max(cpu, mem) > a.near: print("  so    " + ("pool jobs are running here" if here else "no pool job from here; the load is from the apps above"))
+        print()
+    q = sorted((j for j in js if j["state"] == "queued"), key=turn)
+    if q: print("Queue: " + ", ".join(f"{j['name']} ({j.get('prio') or 'normal'}, for {'/'.join(j['on'])})" for j in q))
+    print("Needs attention:" if odd else "Nothing looks stuck or leaking.")
+    for x in odd: print(f"  [{x['kind']}] {x['host']}: {x['what']}\n      {x['do']}")
+    return 0
+
+
+def priority(a):
+    d = find_job(a.id); j = load(d)
+    if j["state"] != "queued": say(f"{j['name']} is {j['state']}; priority only orders the queue")
+    store(d, prio=a.level); out(a, public(load(d)), line(load(d))); return 0
+
+
+def routes_of(top):
+    f = pathlib.Path(top, "rack.json")
+    if not f.exists(): sys.exit(f"rack: no rack.json in {top}")
+    try: return json.loads(f.read_text())["jobs"]
+    except (ValueError, KeyError) as e: sys.exit(f"rack: {f} is not readable: {e!r}")
+
+
+def public(j): return {k: v for k, v in j.items() if k not in ("argv", "sets", "cwd", "pid", "tree")}
+
+
+def out(a, data, text):
+    print(json.dumps(data) if getattr(a, "json", False) else text)
+
+
+def show_routes(a):
+    if a.json: print(json.dumps(routes_of(git("rev-parse", "--show-toplevel")))); return 0
+    for name, r in routes_of(git("rev-parse", "--show-toplevel")).items():
+        print(f"{name:<18}{('this machine' if r.get('here') else ' or '.join(r['on'])):<14}{r.get('about', '')}")
+    return 0
+
+
+def submit(a):
+    top = git("rev-parse", "--show-toplevel"); routes = routes_of(top)
+    if a.name not in routes: sys.exit(f"rack: no job '{a.name}'. Known: {', '.join(routes)}")
+    r, sets = routes[a.name], []
+    for kv in a.set:
+        k, eq, v = kv.partition("=")
+        if not eq or not re.fullmatch(r"[A-Za-z_]\w*", k): sys.exit(f"rack: expected NAME=value, got {kv!r}")
+        if k not in r.get("params", []): sys.exit(f"rack: '{a.name}' takes no {k}. Allowed: {', '.join(r.get('params', [])) or 'none'}")
+        sets.append(f"export {k}={shlex.quote(v)}; ")
+    missing = [p for p in r.get("send", []) if not os.path.exists(os.path.join(top, p))]
+    if missing: sys.exit(f"rack: missing here, needed by the job: {', '.join(missing)}")
+    sha = snapshot(top, [os.path.join(top, p) for p in r.get("send", [])]); tree = git("rev-parse", sha + "^{tree}")
+    same = [j for j in all_jobs() if j["state"] in OPEN and (j["name"], j["tree"], j["sets"]) == (a.name, tree, sets)]
+    if same and a.priority and PRIO[a.priority] > PRIO.get(same[0].get("prio"), 1): store(JOBS / same[0]["id"], prio=a.priority)
+    if same: say("the same job on the same code is already under way"); out(a, public(same[0]), same[0]["id"]); return 0
+    done = [j for j in all_jobs() if j["state"] == "passed" and not r.get("out") and (j["name"], j["tree"], j["sets"]) == (a.name, tree, sets) and time.time() - j["ended"] < 86400]
+    if done and not a.again: say("already passed on exactly this code (--again runs it anyway)"); out(a, public(done[-1]), done[-1]["id"]); return 0
+    JOBS.mkdir(parents=True, exist_ok=True)
+    base = time.strftime("%m%d-%H%M%S"); d = None
+    for i in range(100):
+        d = JOBS / f"{base}-{i:02d}"
+        try: d.mkdir(); break
+        except FileExistsError: continue
+    os.chmod(d, 0o700); run_ = "".join(sets) + r["run"]; me = os.path.abspath(__file__)
+    if r.get("here"): argv = [os.environ.get("SHELL", "/bin/sh"), "-c", run_]
+    else:
+        argv = [sys.executable, me, *(["--disk", str(r["disk"])] if "disk" in r else []), *(["--mem", str(r["mem"])] if "mem" in r else []),
+                "auto", "--on", ",".join(r["on"]), "--wait", str(r.get("wait", 7200)), "--busy", str(r.get("busy", 90)), "--sha", sha, "--only-out"]
+        for o in r.get("out", []): argv += ["--out", o]
+        for x in r.get("deps", []): argv += ["--deps", x]
+        if "deps" in r and not r["deps"]: argv += ["--no-deps"]
+        argv += ["--", run_]
+    cwd = os.path.join(top, r.get("dir", "."))
+    store(d, id=d.name, name=a.name, by=a.by or os.environ.get("RACK_BY") or os.path.basename(top), on=[] if r.get("here") else r["on"],
+          state="queued", host="this machine" if r.get("here") else None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None)
+    p = subprocess.Popen([sys.executable, me, "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+    store(d, pid=p.pid); out(a, public(load(d)), d.name)
+    for old in sorted(JOBS.glob("*"))[:-200]:
+        if (load(old) or {}).get("state") not in OPEN: shutil.rmtree(old, ignore_errors=True)
+    return 0
+
+
+def job_main(a):
+    d = JOBS / a.id; j = json.loads((d / "job.json").read_text())
+    mark = pathlib.Path.home() / ".rack/run" / str(os.getpid())
+    if not j["on"]: store(d, state="running", started=time.time()); mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()
+    p = subprocess.Popen(j["argv"], cwd=j["cwd"], env={**os.environ, "RACK_JOB": str(d)})
+    try: rc = p.wait(); state = "passed" if rc == 0 else "failed"
+    except KeyboardInterrupt:
+        p.terminate(); state, rc = "cancelled", 130
+        try: p.wait(20)
+        except subprocess.TimeoutExpired: p.kill()
+    if mark.exists(): mark.unlink()
+    store(d, state=state, rc=rc, ended=time.time()); return rc
+
+
+def find_job(id_):
+    hits = [d for d in JOBS.glob("*") if d.name == id_] if id_ != "last" else sorted(JOBS.glob("*"))[-1:]
+    if not hits: sys.exit(f"rack: no job {id_}")
+    return hits[0]
+
+
+def line(j):
+    end = j.get("ended") or time.time(); took = int(end - (j.get("started") or j["submitted"]))
+    return f"{j['id']:<16}{j['state']:<11}{j['name']:<18}{(j.get('host') or 'waiting: ' + '/'.join(j['on'])):<22}{took // 60:>3}m{took % 60:02d}s  {j.get('prio') or 'normal':<7} {j['by']}"
+
+
+def elsewhere():
+    """Open and recent jobs that other pool machines submitted themselves."""
+    def ask(h):
+        try: p = subprocess.run([*SSH, h, "~/.local/bin/rack jobs --json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired: return []
+        try: return [{**j, "by": f"{j['by']} @{h}", "from": h} for j in json.loads(p.stdout)]
+        except ValueError: return []  # no rack there (a pure worker) or unreachable
+    hosts = [h for l in HOSTS.read_text().splitlines() if (h := l.split("#")[0].strip())] if HOSTS.exists() else []
+    if not hosts: return []
+    with cf.ThreadPoolExecutor(len(hosts)) as ex: return [j for js in ex.map(ask, hosts) for j in js]
+
+
+def where(a):
+    top = git("rev-parse", "--show-toplevel"); routes = routes_of(top)
+    if a.name not in routes: sys.exit(f"rack: no job '{a.name}'. Known: {', '.join(routes)}")
+    r = routes[a.name]
+    if r.get("here"): out(a, [{"host": "this machine", "free": True}], "this machine"); return 0
+    rows = []; lim = argparse.Namespace(busy=r.get("busy", 90), disk=r.get("disk", a.disk), mem=r.get("mem", a.mem))
+    nodes = {n["host"]: n for n in survey()}; open_ = [j for j in all_jobs() if j["state"] in OPEN]; ok = 1
+    for h in r["on"]:
+        n = nodes.get(h, {"host": h, "error": "not in the host list"}); why = too_busy(n, lim)
+        q = [j for j in open_ if h in j["on"]]; run_ = [j["name"] for j in q if j["state"] == "running" and j.get("host") == h]
+        load_ = "" if "error" in n else "CPU {:.0f}%, memory {:.0f}%".format(*used(n))
+        full = not why and len(run_) >= slots(n, lim)
+        if not why and not full: ok = 0
+        rows.append({"host": h, "free": not why and not full, "reason": why, "running": run_, "queued": sum(j["state"] == "queued" for j in q)})
+        if a.json: continue
+        print(f"{h:<8}{'free' if not why and not full else 'busy' if not why or 'error' not in n else 'offline':<9}{load_:<26}"
+              f"running: {', '.join(run_) or '-'}   queued: {sum(j['state'] == 'queued' for j in q)}{'   (' + why + ')' if why else ''}")
+    out(a, rows, f"run it with: rack submit {a.name}"); return ok
+
+
+def screen_url(host):
+    """(how, argv) to show the machine's desktop, or None when it shares no screen."""
+    import socket
+    c = dict(l.split(" ", 1) for l in subprocess.run(["ssh", "-G", host], capture_output=True, text=True).stdout.splitlines() if " " in l)
+    addr, user = c.get("hostname", host), c.get("user", "")
+    def up(port):
+        try: socket.create_connection((addr, port), 2).close(); return True
+        except OSError: return False
+    if up(5900): return "Screen Sharing", ["open", f"vnc://{user}@{addr}"]
+    if up(4000): return "NoMachine", ["open", "-a", "NoMachine"]
+    if up(3389): return "Remote Desktop", ["open", f"rdp://full%20address=s:{addr}&username=s:{user}"]
+
+
+def screen(a):
+    known = [l.split("#")[0].strip() for l in HOSTS.read_text().splitlines()] if HOSTS.exists() else []
+    if a.name not in filter(None, known): sys.exit(f"rack: no machine '{a.name}'. Known: {', '.join(filter(None, known))}")
+    hit = screen_url(a.name)
+    if not hit: sys.exit(f"rack: {a.name} is not sharing its screen (or is off)")
+    if not shutil.which(hit[1][0]): sys.exit(f"rack: {a.name} shares its screen with {hit[0]}, but this machine has no '{hit[1][0]}' command to show it: {hit[1][-1]}")
+    print(f"{a.name}: opening {hit[0]}" + (", pick it in the list" if hit[0] == "NoMachine" else ""), flush=True)
+    return subprocess.run(hit[1]).returncode
+
+
+UI = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Build pool</title><style>
+:root{color-scheme:light dark;--b:light-dark(#d9dedb,#343a37);--p:light-dark(#fff,#1d211f);--d:light-dark(#58625d,#a3ada8)}*{box-sizing:border-box}
+body{margin:0;padding:20px;font:15px/1.45 system-ui;background:light-dark(#f3f5f4,#131615);color:light-dark(#19201c,#e8ecea);max-width:1180px;margin-inline:auto}
+h1{font-size:20px;margin:0 0 14px}h2{font-size:16px;margin:24px 0 8px}#m{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
+.c{background:var(--p);border:1px solid var(--b);border-radius:8px;padding:12px}.c b{display:block}.r{display:grid;grid-template-columns:64px 1fr 40px;gap:8px;align-items:center;font-size:13px}
+meter{width:100%}small{color:var(--d)}.w{overflow:auto;background:var(--p);border:1px solid var(--b);border-radius:8px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td.y{white-space:normal;min-width:220px}td,th{padding:8px 12px;text-align:left;border-top:1px solid var(--b);white-space:nowrap}th{border:0;color:var(--d);font-weight:500}tr[data-i]{cursor:pointer}tr[aria-selected=true]{background:light-dark(#e3efe9,#25342d)}
+.passed{color:light-dark(#176b3a,#7fd6a2)}.failed,.lost{color:light-dark(#b3261e,#ff9d94)}.running{color:light-dark(#0b57a4,#8fc1ff)}
+#s{display:grid;gap:8px}#s .c{border-left:3px solid light-dark(#b26a00,#e8a33d)}.a{margin-top:8px;font-size:13px}.a td{padding:3px 0 3px 8px;text-align:right}.a td:first-child{padding-left:0;text-align:left;width:100%;white-space:normal;overflow-wrap:anywhere}
+button{font:inherit;font-size:13px;margin-top:8px;padding:6px 12px;border:1px solid var(--b);border-radius:6px;background:none;color:inherit;cursor:pointer}
+pre{margin:0;padding:12px;max-height:440px;overflow:auto;font:12.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<h1>Build pool</h1><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job<th>Machine<th>Priority<th>Time<th>Why it failed<th>Asked by<th>ID</thead><tbody id=j></tbody></table></div>
+<h2 id=t>Log</h2><div class=w><pre id=l>Pick a job to see its log.</pre></div><script>
+const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null;
+const get=async u=>(await fetch(u)).json(),dur=s=>Math.floor(s/60)+'m '+String(Math.floor(s%60)).padStart(2,'0')+'s';
+async function machines(){try{const d=await get('/api/machines'),a=d.machines;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));
+ if(n.error){c.append(e('small','Offline: '+n.error));return c}c.append(e('small',n.phys+' cores ('+n.threads+' threads) · '+n.memTotal.toFixed(0)+' GB memory'));for(const[k,v]of[['CPU',n.cpu],['Memory',n.mem],['Disk',n.diskUsed]]){const r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:100,high:80,low:70,optimum:0,value:v});g.ariaLabel=k;r.append(e('span',k),g,e('span',Math.round(v)+'%'));c.append(r)}
+ c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}))}finally{setTimeout(machines,12000)}}
+async function jobs(){try{const a=await get('/api/jobs');$('j').replaceChildren(...a.map(j=>{const r=e('tr');if(!j.from){r.dataset.i=j.id;r.tabIndex=0;r.ariaSelected=j.id===sel;r.onclick=()=>{sel=j.id;jobsNow();log()};r.onkeydown=k=>{if(k.key==='Enter')r.onclick()}}
+ r.append(e('td',j.state,j.state),e('td',j.name),e('td',j.host||'waiting for '+j.on.join('/')),e('td',j.prio||'normal',j.prio==='high'?'running':''),e('td',dur(j.took)),e('td',j.why,'y'),e('td',j.by),e('td',j.id));return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
+const jobsNow=jobs;async function log(){if(!sel)return;try{const d=await get('/api/log?id='+encodeURIComponent(sel)),p=$('l'),end=p.scrollTop+p.clientHeight>p.scrollHeight-30;$('t').textContent='Log: '+d.name+' '+sel;p.textContent=d.text||'(nothing yet)';if(end)p.scrollTop=p.scrollHeight}catch{}}
+machines();jobs();setInterval(jobs,3000);setInterval(log,2000)</script></html>"""
+
+
+def ui(a):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+    cache, asking, guard = {}, set(), threading.Lock()
+    def cached(key, ttl, fn):
+        """Asking all machines takes seconds: hand out the last answer at once and refresh it behind the page's back."""
+        def ask():
+            try: cache[key] = (time.time(), fn())
+            except Exception as e: say(repr(e))
+            finally: asking.discard(key)
+        with guard:
+            if key in asking: go = False
+            else: go = key not in cache or time.time() - cache[key][0] > ttl
+            if go: asking.add(key); threading.Thread(target=ask, daemon=True).start()
+        for _ in range(600):
+            if key in cache or key not in asking: break
+            time.sleep(.1)
+        return cache[key][1]
+    def pool():
+        nodes = machines(a); hist = sample(nodes); out = []
+        for n in nodes:
+            if "error" in n: out.append({"host": n["host"], "error": n["error"]}); continue
+            cpu, mem = used(n); out.append({"host": n["host"], "cpu": cpu, "mem": mem, "disk": n["disk_free"] // 1024, "slots": slots(n, a), "diskTotal": n["disk_total"] // 1024, "diskUsed": 100 - 100 * n["disk_free"] / (n["disk_total"] or n["disk_free"] or 1),
+                                            "phys": n["phys"], "threads": n["cores"], "memFree": n["mem_free"] / 1024, "memTotal": n["mem_total"] / 1024, "busy": by_hand(n), "apps": apps(n)})
+        return {"machines": out, "attention": suspects(nodes, all_jobs(), hist)}
+    def watch():
+        while True:
+            try: cached("m", 10, pool)
+            except Exception as e: say(repr(e))  # one bad round must not end the monitoring
+            time.sleep(300)
+    threading.Thread(target=watch, daemon=True).start()
+    def joblist():
+        js = all_jobs()[-60:] + cached("else", 20, elsewhere)
+        keep = ("id", "state", "name", "host", "on", "by", "from", "prio")
+        return [{**{k: j.get(k) for k in keep}, "why": j.get("why") or reason(j) if not j.get("from") else "", "took": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}
+                for j in sorted(js, key=lambda j: (j["state"] not in OPEN, -j["submitted"]))]
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            u = urlparse(self.path)
+            if self.headers.get("Host") not in (f"localhost:{a.port}", f"127.0.0.1:{a.port}"): return self.out(403, "text/plain", b"no")
+            if u.path == "/": return self.out(200, "text/html; charset=utf-8", UI.encode())
+            if u.path == "/api/machines": d = cached("m", 10, pool)
+            elif u.path == "/api/jobs": d = joblist()
+            elif u.path == "/api/log":
+                i = parse_qs(u.query).get("id", [""])[0]; hit = [j for j in all_jobs() if j["id"] == i]
+                if not hit: return self.out(404, "application/json", b"{}")
+                d = {"name": hit[0]["name"], "text": (JOBS / i / "log").read_bytes()[-60000:].decode(errors="replace")}
+            else: return self.out(404, "text/plain", b"no")
+            self.out(200, "application/json", json.dumps(d).encode())
+        def do_POST(self):
+            # the Origin check keeps other web pages from opening windows here
+            if self.path != "/api/screen" or self.headers.get("Origin") not in (f"http://localhost:{a.port}", f"http://127.0.0.1:{a.port}"): return self.out(403, "text/plain", b"no")
+            host = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 200)).decode(errors="replace")
+            r = subprocess.run([sys.executable, __file__, "screen", "--", host], capture_output=True, text=True)
+            self.out(200, "text/plain; charset=utf-8", (r.stdout or r.stderr).strip().encode())
+        def out(self, code, kind, body):
+            self.send_response(code); self.send_header("Content-Type", kind); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *x): pass
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), H); print(f"http://localhost:{a.port}", flush=True)
+    try: srv.serve_forever()
+    except KeyboardInterrupt: return 0
+
+
+def jobs(a):
+    js = all_jobs()
+    if a.everywhere: js = sorted(js + elsewhere(), key=lambda j: j["submitted"])
+    show = [j for j in js if j["state"] in OPEN] if a.open else js[-20:]
+    out(a, [{**public(j), "why": reason(j) if not j.get("from") else ""} for j in show], "\n".join(line(j) + (f"\n{'':<16}{x}" if not j.get("from") and (x := reason(j)) else "") for j in show) or "no jobs"); return 0
+
+
+def logs(a):
+    f = find_job(a.id) / "log"; text = f.read_text(errors="replace").splitlines()
+    text = "\n".join(text if a.all else text[-a.lines:] if a.lines else []); out(a, {"id": a.id, "text": text}, text); return 0
+
+
+def wait(a):
+    """Exit code of the job, or 99 if it is still going when --timeout ends."""
+    d, end = find_job(a.id), time.time() + a.timeout
+    while (j := load(d)) and j["state"] in OPEN and time.time() < end: time.sleep(1)
+    odd = [x for x in suspects([], all_jobs(), []) if x["job"] == d.name and j["state"] in OPEN]
+    if a.json: print(json.dumps({**public(j), "attention": odd, "log": (d / "log").read_text(errors="replace").splitlines()[-a.lines:] if a.lines else []}))
+    else:
+        print(line(j))
+        for x in odd: print(f"WARNING [{x['kind']}] {x['what']}\n  {x['do']}")
+        logs(argparse.Namespace(id=d.name, all=False, lines=a.lines))
+    return 99 if j["state"] in OPEN else (j.get("rc") if j.get("rc") is not None else 1)
+
+
+def cancel(a):
+    d = find_job(a.id); j = load(d)
+    if j["state"] not in OPEN: out(a, public(j), line(j)); return 0
+    os.kill(j["pid"], signal.SIGTERM); a.timeout, a.lines = 30, 0; wait(a); return 0
+
+
+def status(a):
+    if a.json: return why(a)
+    print(f"{'HOST':<14}{'CORES':>9}{'CPU':>6}{'MEMORY':>8}{'FREE / TOTAL':>17}{'DISK FREE / TOTAL':>19}{'SLOTS':>7}  STATE")
+    nodes = machines(a); sample(nodes)
+    for n in nodes:
+        if "error" in n: print(f"{n['host']:<14}{'':>59}  DOWN: {n['error']}"); continue
+        cpu, mem = used(n); state = too_busy(n, a, n["host"] == "this machine") or "ready"
+        print(f"{n['host']:<14}{n['phys']:>5}/{n['cores']:<3}{cpu:>5.0f}%{mem:>7.0f}%{n['mem_free'] / 1024:>8.1f} / {n['mem_total'] / 1024:.0f} GB{n['disk_free'] / 1024:>11.0f} / {n['disk_total'] / 1024:.0f} GB"
+              f"{slots(n, a):>7}  {state}")
+    return 0
+
+
+def pick(a):
+    best = rank(survey(), a)
+    if not best: return NONE_FREE
+    print(best[0]["host"]); return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--min-idle", type=float, default=25, help="percent idle CPU required (25)")
+    p.add_argument("--mem", type=float, default=5, help="GB of memory per job (5)")
+    p.add_argument("--disk", type=float, default=10, help="GB of free disk required (10)")
+    s = p.add_subparsers(dest="verb", required=True)
+    q = s.add_parser("status"); q.set_defaults(f=status); q.add_argument("--json", action="store_true"); q.set_defaults(near=70)
+    s.add_parser("pick").set_defaults(f=pick)
+    r = s.add_parser("run"); r.set_defaults(f=run)
+    r.add_argument("--ref", default="HEAD"); r.add_argument("command", nargs=argparse.REMAINDER)
+    u = s.add_parser("auto"); u.set_defaults(f=auto)
+    u.add_argument("--busy", type=float, default=80, help="percent CPU or memory that counts as busy (80)")
+    u.add_argument("--near", type=float, default=70, help="CPU or memory percent above which jobs leave this machine (70)")
+    u.add_argument("--wait", type=float, default=120, help="seconds to wait when every machine is busy (120)")
+    u.add_argument("--remote", action="store_true", help="skip this machine unless nothing else is free")
+    u.add_argument("--on", action="append", help="run only on this host (or list: a,b); exit 75 if none takes it")
+    u.add_argument("--sha", help=argparse.SUPPRESS)
+    u.add_argument("--deps", action="append", help="folder with package-lock.json to install first (default: those installed here)")
+    u.add_argument("--send", action="append", default=[], help="git-ignored file the job needs")
+    u.add_argument("--out", action="append", default=[], help="extra ignored path to copy back")
+    u.add_argument("--no-deps", action="store_true", help="install nothing first")
+    u.add_argument("--only-out", action="store_true", help="copy back only the --out paths, no other file")
+    u.add_argument("command", nargs=argparse.REMAINDER)
+    s.add_parser("log", help="last 20 jobs and where they ran").set_defaults(f=log)
+    q = s.add_parser("submit"); q.set_defaults(f=submit); q.add_argument("name"); q.add_argument("set", nargs="*", metavar="NAME=value")
+    q.add_argument("--json", action="store_true"); q.add_argument("--again", action="store_true", help="run even if this code already passed")
+    q.add_argument("--priority", choices=list(PRIO)); q.add_argument("--by", help="who is asking, shown in `rack jobs`")
+    q = s.add_parser("routes"); q.set_defaults(f=show_routes); q.add_argument("--json", action="store_true")
+    q = s.add_parser("where"); q.set_defaults(f=where); q.add_argument("name"); q.add_argument("--json", action="store_true")
+    q = s.add_parser("why", help="what loads each machine, and what looks stuck"); q.set_defaults(f=why); q.add_argument("--json", action="store_true"); q.add_argument("--near", type=float, default=70)
+    q = s.add_parser("priority"); q.set_defaults(f=priority); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("level", choices=list(PRIO))
+    q = s.add_parser("screen"); q.set_defaults(f=screen); q.add_argument("name")
+    q = s.add_parser("ui"); q.set_defaults(f=ui); q.add_argument("--port", type=int, default=8790)
+    q = s.add_parser("jobs"); q.set_defaults(f=jobs); q.add_argument("--json", action="store_true"); q.add_argument("--everywhere", action="store_true", help="also jobs other machines submitted"); q.add_argument("--open", action="store_true", help="only queued and running")
+    q = s.add_parser("wait"); q.set_defaults(f=wait); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("--timeout", type=float, default=150); q.add_argument("--lines", type=int, default=15)
+    q = s.add_parser("logs"); q.set_defaults(f=logs); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("--lines", type=int, default=60); q.add_argument("--all", action="store_true")
+    q = s.add_parser("cancel"); q.set_defaults(f=cancel); q.add_argument("--json", action="store_true"); q.add_argument("id")
+    q = s.add_parser("_job"); q.set_defaults(f=job_main); q.add_argument("id")
+    s.add_parser("hook").set_defaults(f=hook)
+    s.add_parser("install").set_defaults(f=install)
+    s.add_parser("uninstall").set_defaults(f=lambda a: install(a, on=False))
+    p.set_defaults(busy=80)
+    a = p.parse_args()
+    if a.mem <= 0: p.error("--mem must be positive")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    sys.exit(a.f(a))
+
+
+if __name__ == "__main__":
+    main()
