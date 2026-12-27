@@ -141,6 +141,11 @@ python3 test_rack.py         # about 5 minutes; a fake ssh gives each test machi
 `./update-pool.sh` runs the tests and then installs the same version on every machine that has rack. `./link-pool.sh` lets
 other machines hand out jobs too.
 
+## Background
+
+rack was made while building [Restlord](https://restlord.com), property management software for small landlords. How it works and why:
+[One Python file that sends builds to my idle computers](https://restlord.hashnode.dev/one-python-file-that-sends-builds-to-my-idle-computers).
+
 ## License
 
 [MIT](LICENSE)

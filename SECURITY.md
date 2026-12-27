@@ -18,4 +18,4 @@ What rack does to limit this:
 - Job logs stay in `~/.rack/jobs`, in folders only your user can open. `rack log` hides the values of `NAME=value` in commands, but `job.json` holds the full command.
 - `./link-pool.sh` is optional. It makes SSH keys without a passphrase on the machines you name.
 
-To report a problem, use "Report a vulnerability" under the Security tab of the repository.
+To report a security problem, write to david@restlord.com instead of opening a public issue.
