@@ -12,6 +12,7 @@
   rack wait|logs|cancel <id>
   rack priority <id> high  low, normal or high; higher goes first in the queue
   rack why                 why is it slow: jobs, top apps, stuck jobs, growing memory, per machine
+  rack speed [machine]     measure how strong each machine is (about 10 s each), strongest first
   rack log                 last 20 jobs and where they ran
   rack auto -- <command>   run here, or in turn on the others above 70%:
                            sends uncommitted work, brings changed files back
@@ -19,11 +20,12 @@
   rack install|uninstall   route Claude Code's heavy commands through `rack auto`
 """
 import argparse, concurrent.futures as cf, fcntl, hashlib, json, os, pathlib, re, shlex, shutil
-import signal, subprocess, sys, tempfile, threading, time, uuid
+import signal, socket, subprocess, sys, tempfile, threading, time, uuid
 
 HOSTS = pathlib.Path(os.environ.get("RACK_HOSTS", "~/.config/rack/hosts")).expanduser()
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+GB = 1048576 / 1e9  # disks are sold and shown in billions of bytes, memory in 1024s
 BUSY, SETUP_FAILED, NONE_FREE = 213, 214, 75
 
 # xcodebuild on a Mac that no rack job is an ancestor of: somebody runs it by hand or from another tool.
@@ -41,13 +43,42 @@ foreign() {
     case " $a " in *" -version "*|*" -list "*|*" -showsdks "*|*" -showdestinations "*|*" -showBuildSettings "*) ;; *) echo "foreign $p $t" ;; esac
   done
 }
+# A GitHub Actions runner has a Runner.Worker process only while it runs a job. The one we run inside ourselves doesn't count.
+github() {
+  ps -A -o pid=,ppid=,etime=,comm= | awk -v me=$$ '
+    {up[$1]=$2; if ($0 ~ /[\/ ]Runner\.Worker$/) age[$1]=$3}
+    END {for (q=me; q+0>1; q=up[q]) delete age[q]; for (p in age) print "github", p, age[p]}'
+  w=/mnt/c/Windows/System32/tasklist.exe  # inside WSL: a runner on the Windows side is not in our process list
+  [ ! -x "$w" ] || "$w" /NH /FO CSV /FI "IMAGENAME eq Runner.Worker.exe" 2>/dev/null </dev/null | awk -F'","' '/Runner.Worker/ {print "github", $2, "00:00"}'
+}
+'''
+
+# Everyone who sends jobs to a machine queues on that machine, so several computers and agents share one line.
+# ~/.rack/queue/<key> = waiting, refreshed while its sender waits; ~/.rack/run/<pid> = running. Both hold: start time, then who and what as JSON.
+BOARD = r'''
+board() {
+  now=$(date +%s); find "$HOME/.rack/queue" -type f -mmin +2 -exec rm -f {} + 2>/dev/null
+  for f in "$HOME"/.rack/queue/* "$HOME"/.rack/run/*; do
+    [ -s "$f" ] || continue
+    case $f in */run/*) kill -0 "${f##*/}" 2>/dev/null || { rm -f "$f"; continue; }; what=running ;; *) what=queued ;; esac
+    { read -r since; read -r info; } <"$f" 2>/dev/null && echo "job $what $((now - since)) $info"
+  done
+}
+'''
+TICKET = BOARD + r'''
+q=$HOME/.rack/queue; mkdir -p "$q"
+case $1 in
+  take) since=; [ -s "$q/$2" ] && read -r since <"$q/$2"; printf "%s\n%s\n" "${since:-$(date +%s)}" "$3" >"$q/.$2" && mv "$q/.$2" "$q/$2" ;;
+  drop) rm -f "$q/$2" ;;
+esac
+board
 '''
 
 # macOS: top's first sample is meaningless, so take 3 and keep the last 2.
-PROBE = FOREIGN + r'''
+PROBE = FOREIGN + BOARD + r'''
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH LC_ALL=C
 if [ "$(uname)" = Darwin ]; then
-  echo "cores=$(sysctl -n hw.ncpu)"; echo "phys=$(sysctl -n hw.physicalcpu)"
+  echo "model=$(sysctl -n machdep.cpu.brand_string)"; echo "cores=$(sysctl -n hw.ncpu)"; echo "phys=$(sysctl -n hw.physicalcpu)"
   total=$(($(sysctl -n hw.memsize) / 1048576))
   # Same as Activity Monitor's "Memory Used": app + wired + compressed.
   # memory_pressure's "free" looks healthy even on a Mac that is deep in swap.
@@ -58,24 +89,55 @@ if [ "$(uname)" = Darwin ]; then
   if pmset -g batt | grep -q "Battery Power"; then echo ac=0; else echo ac=1; fi
   echo "idle=$(top -l 3 -s 1 -n 0 | awk '/^CPU usage/ {gsub("%",""); print $7}' | tail -2 | sort -n | head -1)"
 else
-  echo "cores=$(getconf _NPROCESSORS_ONLN)"; echo "phys=$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
-  awk '/^MemTotal/ {printf "mem_total=%d\n",$2/1024} /^MemAvailable/ {printf "mem_free=%d\n",$2/1024}' /proc/meminfo
+  echo "model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"; echo "cores=$(getconf _NPROCESSORS_ONLN)"; echo "phys=$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
+  awk '/^MemTotal/ {printf "mem_total=%d\n",$2/1024} /^MemAvailable/ {free=$2; exact=1} /^(MemFree|Buffers|Cached):/ && !exact {free+=$2} END {printf "mem_free=%d\n",free/1024}' /proc/meminfo
   echo ac=1
   s() { awk '/^cpu / {t=0; for(i=2;i<=9;i++) t+=$i; print t, $5+$6}' /proc/stat; }
   a=$(s); sleep 1; b=$(s); sleep 1; c=$(s)
   echo "idle=$(echo "$a $b $c" | awk '{x=100*($4-$2)/($3-$1+.001); y=100*($6-$4)/($5-$3+.001); print (x<y)?x:y}')"
 fi
 df -Pk "$HOME" | awk 'NR==2 {print "disk_free=" int($4/1024); print "disk_total=" int($2/1024)}'
+# Other disks, each once: volumes of one APFS disk share its space, and read-only ones on a Mac are opened disk images.
+df -Pkl 2>/dev/null | awk -v home="$(df -Pk "$HOME" | awk 'NR==2 {print $1}')" -v mac="$(uname)" '
+  function disk(d) {if (d ~ /^\/dev\/disk/) sub(/s[0-9s]+$/, "", d); return d}
+  BEGIN {seen[disk(home)]=1}
+  $1 !~ /^(\/dev\/|[D-Z]:)/ || $1 ~ /^\/dev\/(loop|ram)/ || $2 < 1048576 {next}
+  {m=$6; for (i=7; i<=NF; i++) m=m " " $i}
+  (mac == "Darwin") != (m ~ /^\/Volumes\//) || m ~ /^\/(boot|snap)/ || seen[disk($1)]++ {next}
+  {print int($4/1024), int($2/1024), m}' |
+while read -r free total at; do [ "$(uname)" = Darwin ] && [ ! -w "$at" ] || echo "disk $free $total $at"; done
 # pid, time since start, CPU %, memory KB, program: only those that matter
 ps -A -o pid=,etime=,pcpu=,rss=,comm= 2>/dev/null | awk '$4 > 51200 || $3 > 5 {$1=$1; print "proc " $0}'
-foreign
+foreign; github; board
+'''
+
+# The same small job on every machine, in perl because every worker has it: hashes, strings, sorting, numbers.
+# Counted per second of processor time, so other programs disturb it little. First one process alone, then one per thread.
+SPEED = r'''
+exec perl -e '
+  my ($secs, $threads) = @ARGV;
+  sub run {
+    my $n = 0; my @t; my $end = time + 6 * $secs;
+    do {
+      my ($s, %h) = ($n + 1);
+      for (1 .. 4000) { $s = ($s * 1103515245 + 12345) % 2147483648; $h{$s % 997} .= chr(65 + $s % 26) }
+      my $x = join ",", sort { $h{$a} cmp $h{$b} } keys %h; $s += length $x; $n++; @t = times;
+    } while ($t[0] + $t[1] < $secs && time < $end);
+    return $n / ($t[0] + $t[1] || 1);
+  }
+  sub all {
+    my ($k, $sum, @r) = (shift, 0);
+    for (1 .. $k) { pipe(my $in, my $out) or die; my $pid = fork; die "fork" unless defined $pid; if (!$pid) { close $in; print $out run(); close $out; exit } close $out; push @r, $in }
+    for my $in (@r) { $sum += <$in> || 0 } 1 while wait > 0; return $sum;
+  }
+  printf "one=%.1f\n", all(1); printf "all=%.1f\n", all($threads);
+' "$1" "$2"
 '''
 
 # flock via perl on fd 9: the kernel frees the slot when this shell dies, so no
 # stale lockfiles. fd 3 is ssh's stdin: EOF means the caller is gone -> kill job.
 JOB = FOREIGN + r'''
-repo=$1 sha=$2 slots=$3 cmd=$4
-[ -z "$(foreign)" ] || exit 213
+repo=$1 sha=$2 slots=$3 cmd=$4 info=$5
 root=$HOME/.rack; mkdir -p "$root/slots" "$root/work" "$root/run"
 i=0; got=
 while [ "$i" -lt "$slots" ]; do
@@ -83,7 +145,7 @@ while [ "$i" -lt "$slots" ]; do
   if perl -e 'use Fcntl ":flock"; open(F,">&=9") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)'; then got=1; break; fi
   i=$((i + 1))
 done
-[ -n "$got" ] || exit 213
+[ -n "$got" ] && [ -z "$(foreign; github)" ] || exit 213   # after the lock, so jobs keep their order
 git="git -C $root/repos/$repo"
 tmp=$(mktemp -d "$root/work/XXXXXX") || exit 1
 job= watch=
@@ -98,7 +160,7 @@ trap cleanup EXIT; trap 'exit 143' TERM INT HUP
 $git worktree add --quiet --detach "$tmp/src" "$sha" || exit 1
 cd "$tmp/src" || exit 1
 exec 3<&0
-perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc "$cmd" </dev/null 3<&- 9>&- & job=$!; : >"$root/run/$job"
+perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc "$cmd" </dev/null 3<&- 9>&- & job=$!; printf "%s\n%s\n" "$(date +%s)" "$info" >"$root/run/$job"
 perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >/dev/null 2>&1 9>&- & watch=$!
 wait "$job"; rc=$?
 exit "$rc"
@@ -108,8 +170,7 @@ exit "$rc"
 # Persistent per-slot checkout (slot lock makes it exclusive), so ignored files
 # such as node_modules survive between jobs. $0.. set by the login shell for PATH.
 AUTO = FOREIGN + r"""
-repo=$1 sha=$2 slots=$3 cmd=$4 id=$5 sub=$6 deps=$7 outs=$8 only=$9
-[ -z "$(foreign)" ] || exit 213
+repo=$1 sha=$2 slots=$3 cmd=$4 id=$5 sub=$6 deps=$7 outs=$8 only=$9; shift 9; key=$1 info=$2
 root=$HOME/.rack; mkdir -p "$root/slots" "$root/ws" "$root/out" "$root/run"
 i=0; got=
 while [ "$i" -lt "$slots" ]; do
@@ -117,7 +178,7 @@ while [ "$i" -lt "$slots" ]; do
   if perl -e 'use Fcntl ":flock"; open(F,">&=9") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)'; then got=1; break; fi
   i=$((i + 1))
 done
-[ -n "$got" ] || exit 213
+[ -n "$got" ] && [ -z "$(foreign; github)" ] || exit 213   # after the lock, so jobs keep their order
 bare=$root/repos/$repo; ws=$root/ws/$repo-$i; mark=$root/out/$id.mark
 job= watch=
 cleanup() {
@@ -127,6 +188,7 @@ cleanup() {
   rm -f "$mark"
 }
 trap cleanup EXIT; trap 'exit 143' TERM INT HUP
+rm -f "$root/queue/$key"
 [ -e "$ws/.git" ] || { git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
 cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq || exit 214
 ws=$(pwd -P); cd "$ws"; echo "RACKWS=$ws" >&2   # real path, so jobs print it even when the home folder is a link
@@ -143,7 +205,7 @@ done
 rm -f "$mark.log"; : >"$mark"; sleep 0.05; cd "$sub" || exit 214
 exec "${SHELL:-/bin/sh}" -c "$cmd"'
 eval "set -- $deps"
-perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc 'exec "$@"' rack sh -c "$INNER" rack "$mark" "$sub" "$cmd" "$@" </dev/null 3<&- 9>&- & job=$!; : >"$root/run/$job"
+perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc 'exec "$@"' rack sh -c "$INNER" rack "$mark" "$sub" "$cmd" "$@" </dev/null 3<&- 9>&- & job=$!; printf "%s\n%s\n" "$(date +%s)" "$info" >"$root/run/$job"
 perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >/dev/null 2>&1 9>&- & watch=$!
 wait "$job"; rc=$?
 [ -e "$mark" ] || exit "$rc"
@@ -172,16 +234,48 @@ def seconds(t):
     return v + int(days or 0) * 86400
 
 
+def board(text):
+    """Jobs waiting or running on a machine, whoever sent them: lines `job <state> <seconds> <json>`."""
+    out = []
+    for l in text.splitlines():
+        if l.startswith("job ") and len(f := l.split(None, 3)) == 4:
+            try: j = json.loads(f[3]); out.append({**{k: j.get(k) for k in ("id", "name", "by", "from", "prio", "key", "ok")}, "state": f[1], "age": int(f[2])})
+            except (ValueError, AttributeError): continue
+    return out
+
+
+def tag(cmd):
+    """Who and what, shown to everybody who uses the same machines."""
+    me = socket.gethostname().split(".")[0]; d = pathlib.Path(os.environ["RACK_JOB"]) if os.environ.get("RACK_JOB") else None
+    j = load(d) or {} if d else {}; id_ = j.get("id") or f"{os.getpid()}-{int(time.time())}"
+    return {"id": id_, "key": re.sub(r"[^\w.-]", "_", f"{me}-{id_}"), "name": j.get("name") or masked(cmd)[:60], "by": j.get("by") or os.environ.get("RACK_BY") or os.path.basename(os.getcwd()), "from": me, "prio": j.get("prio") or "normal"}
+
+
+def ticket(host, what, t):
+    """Take or refresh our place in that machine's line, or drop it. Returns what is on its board, None when it did not answer."""
+    try: p = subprocess.run([*SSH, host, remote(TICKET, what, t["key"], json.dumps(t))], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired: return None
+    return board(p.stdout) if p.returncode == 0 else None
+
+
+def our_turn(seen, t):
+    """Higher priority first, then who has waited longest on that machine, by its own clock. Who finds it too busy for their job holds up nobody."""
+    line = [j for j in seen or [] if j["state"] == "queued" and (j["ok"] or j["key"] == t["key"])]; mine = next((j for j in line if j["key"] == t["key"]), {**t, "age": -1})
+    rank_ = lambda j: (-PRIO.get(j["prio"], 1), -j["age"], j["key"] or "")
+    return not any(rank_(j) < rank_(mine) for j in line if j["key"] != t["key"])
+
+
 def parse(text):
-    kv = dict(l.split("=", 1) for l in text.splitlines() if "=" in l and not l.startswith("proc ")); procs = []
-    foreign = [{"pid": int(f[1]), "age": seconds(f[2])} for l in text.splitlines() if (f := l.split()) and f[0] == "foreign" and len(f) == 3]
+    kv = dict(l.split("=", 1) for l in text.splitlines() if "=" in l and not l.startswith(("proc ", "disk ", "job "))); procs = []
+    foreign, github = ([{"pid": int(f[1]), "age": seconds(f[2])} for l in text.splitlines() if (f := l.split()) and f[0] == kind and len(f) == 3] for kind in ("foreign", "github"))
+    disks = [{"at": f[3], "free": int(f[1]), "total": int(f[2])} for l in text.splitlines() if l.startswith("disk ") and len(f := l.split(None, 3)) == 4]
     for l in text.splitlines():
         f = l.split(None, 5)
         if len(f) == 6 and f[0] == "proc":
             app = re.search(r"([^/]+)\.app/", f[5])  # helpers count as their app
             try: procs.append({"pid": int(f[1]), "age": seconds(f[2]), "cpu": float(f[3]), "mb": int(f[4]) // 1024, "app": app.group(1) if app else os.path.basename(f[5])})
             except ValueError: continue
-    return {"phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
+    return {"jobs": board(text), "model": re.sub(r"\((R|TM)\)| CPU| @.*", "", kv.get("model", "")).strip(), "phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "github": github, "disks": disks, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
             "mem_free": int(kv["mem_free"]), "ac": kv["ac"] == "1",
             "idle": float(kv["idle"]), "disk_free": int(kv["disk_free"])}
 
@@ -200,14 +294,19 @@ def probe(host):
         return {"host": host, "error": f"unreadable probe output: {e!r}"}
 
 
+OFF = "shown only, takes no jobs"
+
+
 def by_hand(n):
-    """Reason text when an xcodebuild runs there that rack did not start; rack stays off that Mac until it ends."""
-    x = n.get("foreign")
-    return f"xcodebuild not started by rack is running there, {span(max(p['age'] for p in x))} (process {', '.join(str(p['pid']) for p in x)})" if x else None
+    """Reason text when an xcodebuild or a GitHub Actions job runs there that rack did not start; rack stays off until it ends."""
+    for kind, what in (("foreign", "xcodebuild not started by rack"), ("github", "a GitHub Actions job")):
+        if x := n.get(kind): return f"{what} is running there{', ' + span(age) if (age := max(p['age'] for p in x)) else ''} (process {', '.join(str(p['pid']) for p in x)})"
+    return None
 
 
 def why_not(n, a):
     if "error" in n: return n["error"]
+    if n.get("off"): return OFF
     if by_hand(n): return by_hand(n)
     if not n["ac"]: return "on battery"
     if n["idle"] < a.min_idle: return f"CPU idle < {a.min_idle:g}%"
@@ -216,24 +315,42 @@ def why_not(n, a):
     return None
 
 
+POINT = 4.5  # runs per second worth one point: one i7-3770 core does about 450
+SPEEDS = pathlib.Path.home() / ".rack/speed.json"
+
+
+def speeds():
+    try: return json.loads(SPEEDS.read_text())
+    except (OSError, ValueError): return {}
+
+
+def strongest(nodes):
+    """Most free computing power first: measured points where `rack speed` ran, else threads at the pool's usual speed; then free memory."""
+    known = speeds(); per = sorted(known[n["host"]]["all"] / n["cores"] for n in nodes if n["host"] in known); usual = per[len(per) // 2] if per else 1
+    return sorted(nodes, key=lambda n: (-n["idle"] * (known[n["host"]]["all"] if n["host"] in known else n["cores"] * usual), -n["mem_free"]))
+
+
 def rank(nodes, a):
-    ok = [n for n in nodes if why_not(n, a) is None]
-    return sorted(ok, key=lambda n: (-n["idle"] * n["cores"], -n["mem_free"]))
+    return strongest([n for n in nodes if why_not(n, a) is None])
 
 
 def slots(n, a):
     return max(1, min(int(n["mem_total"] / 1024 // a.mem), n["cores"] // 4))
 
 
+def hosts_of():
+    """Machine names in file order. A line `name off` is a machine that is shown but takes no jobs."""
+    return {f[0]: f[1:] == ["off"] for l in HOSTS.read_text().splitlines() if (f := l.split("#")[0].split())} if HOSTS.exists() else {}
+
+
 def survey():
-    try:
-        hosts = [h for l in HOSTS.read_text().splitlines() if (h := l.split("#")[0].strip())]
-    except FileNotFoundError:
-        sys.exit(f"rack: no host file at {HOSTS}; put one SSH alias per line in it")
+    if not HOSTS.exists(): sys.exit(f"rack: no host file at {HOSTS}; put one SSH alias per line in it")
+    if any(len(f := l.split("#")[0].split()) > 2 or f[1:] not in ([], ["off"]) for l in HOSTS.read_text().splitlines()): sys.exit(f"rack: {HOSTS}: one name per line, with `off` after it if the machine takes no jobs")
+    known = hosts_of(); hosts = list(known)
     if not hosts: sys.exit(f"rack: {HOSTS} lists no hosts")
-    if any(h.startswith("-") or " " in h for h in hosts): sys.exit("rack: bad host name")
+    if any(h.startswith("-") for h in hosts): sys.exit("rack: bad host name")
     with cf.ThreadPoolExecutor(len(hosts)) as ex:
-        return list(ex.map(probe, hosts))
+        return [{**n, "off": known[n["host"]]} for n in ex.map(probe, hosts)]
 
 
 def git(*args):
@@ -271,7 +388,7 @@ def run(a):
         if not ship(n["host"], repo, sha):
             print(f"rack: could not send code to {n['host']}, trying next", file=sys.stderr); continue
         print(f"rack: {sha[:10]} on {n['host']}", file=sys.stderr, flush=True)
-        p = subprocess.Popen([*SSH, n["host"], remote(JOB, repo, sha, slots(n, a), cmd)],
+        p = subprocess.Popen([*SSH, n["host"], remote(JOB, repo, sha, slots(n, a), cmd, json.dumps(tag(cmd)))],
                              stdin=subprocess.PIPE)
         try:
             rc = p.wait()
@@ -292,6 +409,7 @@ def used(n):
 
 def too_busy(n, a, local=False):
     if "error" in n: return n["error"]
+    if n.get("off"): return OFF
     if by_hand(n): return by_hand(n)
     cpu, mem = used(n)
     if cpu >= a.busy: return f"CPU {cpu:.0f}% used"
@@ -320,10 +438,13 @@ def local_slot(n, a):
 LOG = pathlib.Path.home() / ".rack/log.tsv"
 
 
+def masked(cmd): return re.sub(r"\b([A-Za-z_]\w*)=\S+", r"\1=...", cmd).replace("\n", " ").replace("\t", " ")
+
+
 def record(host, start, rc, cmd):
     try:
         LOG.parent.mkdir(exist_ok=True)
-        shown = re.sub(r"\b([A-Za-z_]\w*)=\S+", r"\1=...", cmd).replace("\n", " ").replace("\t", " ")[:160]
+        shown = masked(cmd)[:160]
         with open(os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
             f.write(f"{time.strftime('%m-%d %H:%M:%S')}\t{host}\t{time.time() - start:.0f}s\texit {rc}\t{os.path.basename(os.getcwd())}\t{shown}\n")
     except OSError: pass
@@ -348,11 +469,16 @@ def take_turns(nodes):
 def say(msg): print(f"rack: {msg}", file=sys.stderr, flush=True)
 
 
+def leave_mark(pid, t):
+    mark = pathlib.Path.home() / ".rack/run" / str(pid); mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text(f"{int(time.time())}\n{json.dumps(t)}\n"); return mark
+
+
 def run_local(cmd):
     p = subprocess.Popen([os.environ.get("SHELL", "/bin/sh"), "-c", cmd], start_new_session=True,
                          env={**os.environ, "RACK": "off"})
     mark = pathlib.Path.home() / ".rack/run" / str(p.pid)
-    if os.environ.get("RACK") != "off": mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()  # RACK=off = by hand
+    if os.environ.get("RACK") != "off": leave_mark(p.pid, tag(cmd))  # RACK=off = by hand
     try: rc = p.wait()
     except KeyboardInterrupt:
         os.killpg(p.pid, signal.SIGTERM); return 130
@@ -413,14 +539,14 @@ def fetch_back(host, repo, sha, id_, top, tree=True):
 setup_failed = {}
 
 
-def run_remote(n, a, repo, sha, cmd, top, sub, deps):
+def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
     id_ = uuid.uuid4().hex[:12]; ws = [None]
-    p = subprocess.Popen([*SSH, n["host"], remote(AUTO, repo, sha, slots(n, a), cmd, id_, sub, shlex.join(deps), shlex.join(a.out), "only" if a.only_out else "")],
+    p = subprocess.Popen([*SSH, n["host"], remote(AUTO, repo, sha, slots(n, a), cmd, id_, sub, shlex.join(deps), shlex.join(a.out), "only" if a.only_out else "", t["key"], json.dumps(t))],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     known = threading.Event()
     def pump(src, dst, err):
         for line in src:
-            if err and line.startswith(b"RACKWS="): ws[0] = line[7:].strip(); known.set(); continue
+            if err and line.startswith(b"RACKWS="): ws[0] = line[7:].strip(); known.set(); threading.Thread(target=started).start(); continue
             if not err: known.wait(5)
             if ws[0]: line = line.replace(ws[0], top.encode())  # show this machine's paths
             try: dst.write(line); dst.flush()
@@ -454,6 +580,14 @@ def auto(a):
     if a.on:
         if not shippable: sys.exit("rack: --on needs a git repo with a commit (and no .rack-local)")
         a.remote = True
+    t, lined = tag(cmd), set()   # lined: machines where we stand in line
+    def leave():
+        while lined: ticket(lined.pop(), "drop", t)
+    try: return auto_loop(a, cmd, top, shippable, t, lined, leave)
+    finally: leave()
+
+
+def auto_loop(a, cmd, top, shippable, t, lined, leave):
     broken = {}; sha, deadline, skip, told = None, time.time() + a.wait, set(), False
     while True:
         me = {"host": "this machine", "error": "pinned"} if a.on else probe_local()
@@ -467,15 +601,20 @@ def auto(a):
         nodes = [n for n in survey() if n["host"] not in skip and (not a.on or n["host"] in a.on)] if shippable else []
         ready = [n for n in nodes if not too_busy(n, a)]
         if a.on and older_waiting(a.on): ready = []
-        for n in take_turns(ready):
+        seen = {}
+        if a.on:
+            for n in nodes:
+                if "error" not in n and not n["off"] and (got := ticket(n["host"], "take", {**t, "ok": n in ready})) is not None: lined.add(n["host"]); seen[n["host"]] = got
+        for n in strongest(ready) if a.on else take_turns(ready):
             if sha is None:
                 sha = a.sha or snapshot(top, a.send)
                 common = os.path.realpath(os.path.join(os.getcwd(), git("rev-parse", "--git-common-dir")))
                 repo = hashlib.sha256(common.encode()).hexdigest()[:12] + ".git"  # worktrees share one copy
                 sub, deps = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top)), [] if a.no_deps else a.deps or dep_dirs(top)
+            if not our_turn(seen[n["host"]] if n["host"] in seen else ticket(n["host"], "look", t), t): continue
             if not ship(n["host"], repo, sha): skip.add(n["host"]); say(f"could not send code to {n['host']}"); continue
             say(f"running on {n['host']}"); job_state(state="running", host=n["host"], started=time.time())
-            rc = run_remote(n, a, repo, sha, cmd, top, sub, deps)
+            rc = run_remote(n, a, repo, sha, cmd, top, sub, deps, t, leave)
             if rc is not None: return record(n["host"], start, rc, cmd)
             say(f"{n['host']} could not take the job"); job_state(state="queued", host=None)
             broken[n["host"]] = broken.get(n["host"], 0) + (setup_failed.pop(n["host"], 0))
@@ -664,6 +803,55 @@ def machines(a):
         return [me.result(), *rest]
 
 
+def speed(a):
+    """Points: 100 is one core of a 2012 desktop (Intel i7-3770). `all` is every thread working at once, what a build or test run can use."""
+    known = speeds(); nodes = machines(a); names = [n["host"] for n in nodes]
+    if a.name and a.name not in names: sys.exit(f"rack: no machine '{a.name}'. Known: {', '.join(names)}")
+    def test(n):
+        if "error" in n: return n["host"], None, n["error"]
+        if by_hand(n) and not a.name: return n["host"], None, by_hand(n) + "; measure it later"
+        cmd = ["sh", "-c", SPEED, "rack", str(a.seconds), str(n["cores"])]
+        try: p = subprocess.run(cmd if n["host"] == "this machine" else [*SSH, n["host"], remote(SPEED, a.seconds, n["cores"])], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60 + 14 * a.seconds)
+        except subprocess.TimeoutExpired: return n["host"], None, "the test took too long"
+        try: kv = {k: round(float(v) / POINT) for k, v in (l.split("=") for l in p.stdout.split())}; return n["host"], {"one": kv["one"], "all": kv["all"], "at": time.time(), "cpu": round(used(n)[0])}, None
+        except (ValueError, KeyError): return n["host"], None, (p.stderr.strip().splitlines() or ["no answer"])[-1]
+    todo = [n for n in nodes if not a.show and (not a.name or n["host"] == a.name)]; bad = {}
+    if todo:
+        say(f"measuring {', '.join(n['host'] for n in todo)}")
+        with cf.ThreadPoolExecutor(len(todo)) as ex:
+            for h, got, err in ex.map(test, todo):
+                if got: known[h] = got
+                else: bad[h] = err
+        SPEEDS.parent.mkdir(exist_ok=True); SPEEDS.write_text(json.dumps(known))
+    rows = sorted(({"host": n["host"], "model": n.get("model"), "phys": n.get("phys"), "threads": n.get("cores"), "memTotal": n["mem_total"] / 1024 if "mem_total" in n else None, "problem": bad.get(n["host"]), **known.get(n["host"], {})} for n in nodes), key=lambda x: -x.get("all", 0))
+    if a.json: print(json.dumps(rows)); return 1 if bad else 0
+    top = rows[0].get("all") or 1; print(f"{'MACHINE':<14}{'POWER':>7}{'OF BEST':>9}{'ONE CORE':>10}{'CORES':>9}{'MEMORY':>9}  PROCESSOR")
+    for x in rows:
+        size = f"{x['phys']}/{x['threads']}" if x["phys"] else "-"; mem = f"{x['memTotal']:.0f} GB" if x["memTotal"] else "-"
+        print(f"{x['host']:<14}{x.get('all', '-'):>7}{(str(round(100 * x['all'] / top)) + '%') if 'all' in x else '-':>9}{x.get('one', '-'):>10}{size:>9}{mem:>9}  {x['model'] or ''}")
+    for x in rows:
+        if x["problem"]: print(f"{x['host']} was not measured: {x['problem']}")
+        elif x.get("cpu", 0) > 50: print(f"{x['host']} was {x['cpu']}% busy when it was measured, so it may be stronger")
+    print("100 points = one core of an Intel i7-3770 desktop. POWER is all threads together."); return 1 if bad else 0
+
+
+def total(nodes):
+    """What the machines that answered have together. Disk counts every disk, not only the one with the home folder."""
+    up = [n for n in nodes if "error" not in n]
+    return {"machines": len(up), "of": len(nodes), "phys": sum(n["phys"] for n in up), "threads": sum(n["cores"] for n in up), "power": sum(speeds().get(n["host"], {}).get("all", 0) for n in up),
+            **{k: sum(n[k] for n in up) / 1024 for k in ("mem_total", "mem_free")},
+            **{f"disk_{k}": sum(n[f"disk_{k}"] + sum(d[k] for d in n["disks"]) for n in up) * GB for k in ("total", "free")}}
+
+
+def total_line(nodes):
+    t = total(nodes); power = f", power {t['power']} points" if t["power"] else ""   # not inside the text below: Python 3.9 to 3.11 can't read that
+    return (f"All {t['machines']} machines" if t["machines"] == t["of"] else f"{t['machines']} of {t['of']} machines (the rest are offline)") + \
+        f": {t['phys']} cores ({t['threads']} threads){power}, memory {t['mem_free']:.0f} GB free of {t['mem_total']:.0f}, disk {t['disk_free']:.0f} GB free of {t['disk_total']:.0f}"
+
+
+def more_disks(n): return "".join(f", {d['at']} {d['free'] * GB:.0f} GB free of {d['total'] * GB:.0f}" for d in n["disks"])
+
+
 def reason(j):
     """One line on why a finished job did not pass: the last thing it said itself."""
     if j["state"] == "lost": return "its process on this machine is gone (restart or crash)"
@@ -675,19 +863,25 @@ def reason(j):
 
 
 def why(a):
-    nodes = machines(a); js = all_jobs(); odd = suspects(nodes, js, sample(nodes))
-    if getattr(a, "json", False): print(json.dumps({"machines": [{**{k: v for k, v in n.items() if k != "procs"}, "busy": by_hand(n), "apps": apps(n)} for n in nodes], "attention": odd})); return 0
+    nodes = machines(a); js = all_jobs(); gh = [] if getattr(a, "json", False) else github_jobs(); odd = suspects(nodes, js, sample(nodes))
+    if getattr(a, "json", False): print(json.dumps({"machines": [{**{k: v for k, v in n.items() if k != "procs"}, "busy": by_hand(n), "apps": apps(n)} for n in nodes], "total": total(nodes), "attention": odd})); return 0
     for n in nodes:
         if "error" in n: print(f"{n['host']}: offline ({n['error']})\n"); continue
         cpu, mem = used(n); here = [j for j in js if j["state"] == "running" and (j.get("host") == n["host"])]
         print(f"{n['host']}: {'BUSY' if by_hand(n) or max(cpu, mem) > a.near else 'ok'}, CPU {cpu:.0f}% of {n['phys']} cores ({n['cores']} threads), "
-              f"memory {(n['mem_total'] - n['mem_free']) / 1024:.1f} of {n['mem_total'] / 1024:.0f} GB, disk {n['disk_free'] / 1024:.0f} GB free of {n['disk_total'] / 1024:.0f}")
+              f"memory {(n['mem_total'] - n['mem_free']) / 1024:.1f} of {n['mem_total'] / 1024:.0f} GB, disk {n['disk_free'] * GB:.0f} GB free of {n['disk_total'] * GB:.0f}{more_disks(n)}")
+        for j in gh:
+            if j["state"] == "running" and j["host"] == n["host"]: print(f"  job   {j['name']}, GitHub Actions, {span(time.time() - j['started'])}, by {j['by']} ({j['url']})")
+        for j in others([n], js):
+            if j["state"] == "running": print(f"  job   {j['name']}, {span(j['age'])}, by {j['by']}")
         for j in sorted(here, key=turn): print(f"  job   {j['name']}, {j.get('prio') or 'normal'} priority, {span(time.time() - j['started'])}, by {j['by']} ({j['id']})")
         if by_hand(n): print(f"  hand  {by_hand(n)}")
         for x in apps(n): print(f"  app   {x['app']:<28.28}{x['mb'] / 1024:>5.1f} GB{x['cpu']:>6.0f}% of a core")
         if max(cpu, mem) > a.near: print("  so    " + ("pool jobs are running here" if here else "no pool job from here; the load is from the apps above"))
         print()
     q = sorted((j for j in js if j["state"] == "queued"), key=turn)
+    print(total_line(nodes) + "\n")
+    q += [j for j in others(nodes, js) if j["state"] == "queued"]
     if q: print("Queue: " + ", ".join(f"{j['name']} ({j.get('prio') or 'normal'}, for {'/'.join(j['on'])})" for j in q))
     print("Needs attention:" if odd else "Nothing looks stuck or leaking.")
     for x in odd: print(f"  [{x['kind']}] {x['host']}: {x['what']}\n      {x['do']}")
@@ -766,7 +960,7 @@ def submit(a):
 def job_main(a):
     d = JOBS / a.id; j = json.loads((d / "job.json").read_text())
     mark = pathlib.Path.home() / ".rack/run" / str(os.getpid())
-    if not j["on"]: store(d, state="running", started=time.time()); mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()
+    if not j["on"]: store(d, state="running", started=time.time()); os.environ["RACK_JOB"] = str(d); leave_mark(os.getpid(), tag(""))
     p = subprocess.Popen(j["argv"], cwd=j["cwd"], env={**os.environ, "RACK_JOB": str(d)})
     try: rc = p.wait(); state = "passed" if rc == 0 else "failed"
     except KeyboardInterrupt:
@@ -795,9 +989,58 @@ def elsewhere():
         except subprocess.TimeoutExpired: return []
         try: return [{**j, "by": f"{j['by']} @{h}", "from": h} for j in json.loads(p.stdout)]
         except ValueError: return []  # no rack there (a pure worker) or unreachable
-    hosts = [h for l in HOSTS.read_text().splitlines() if (h := l.split("#")[0].strip())] if HOSTS.exists() else []
+    hosts = list(hosts_of())
     if not hosts: return []
     with cf.ThreadPoolExecutor(len(hosts)) as ex: return [j for js in ex.map(ask, hosts) for j in js]
+
+
+def others(nodes, have):
+    """What other computers and agents wait for or run on the pool, read from the machines themselves."""
+    known = {(j["id"], j["name"]) for j in have}; me = socket.gethostname().split(".")[0]; now = time.time(); out = {}
+    for n in nodes:
+        for j in n.get("jobs", []):
+            if (j["id"], j["name"]) in known or j["from"] == me: continue
+            x = out.setdefault((j["key"], j["state"]), {**j, "by": f"{j['by']} @{j['from']}", "host": None, "on": [], "submitted": now - j["age"], "started": None, "ended": None})
+            x["on"].append(n["host"])
+            if j["state"] == "running": x["host"], x["started"] = n["host"], now - j["age"]
+    return list(out.values())
+
+
+GITHUB = HOSTS.with_name("github")
+GH_STATE = {"in_progress": "running", "success": "passed", "cancelled": "cancelled"}
+ENDED = {}
+
+
+def github_jobs():
+    """Open and recent GitHub Actions jobs of the repos listed in ~/.config/rack/github, asked with the `gh` program."""
+    from datetime import datetime
+    if not GITHUB.exists(): return []
+    gh = shutil.which("gh", path=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin")  # a page started at login has a short PATH
+    if not gh: say(f"{GITHUB} lists repos, but the gh program is not installed"); return []
+    known = list(hosts_of())
+    when = lambda t: datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp() if t else None
+    def ask(path):
+        try:
+            p = subprocess.run([gh, "api", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            return json.loads(p.stdout) if p.returncode == 0 else say(f"GitHub: {(p.stderr.strip().splitlines() or ['no answer'])[-1]}")
+        except (subprocess.TimeoutExpired, ValueError) as e: say(f"GitHub: {e}")
+    def machine(name):
+        """A runner named after its machine (`linux`, `pool-linux`) shows as that machine."""
+        if name.startswith("GitHub Actions"): return "GitHub's own"
+        return next((h for h in known if name == h or name.endswith("-" + h)), name)
+    def jobs_of(repo, run):
+        key = run["id"], run["updated_at"]; found = ENDED.get(key)
+        if found is None:
+            found = [{"id": f"gh-{j['id']}", "name": f"{run['name']}: {j['name']}" if j["name"] != run["name"] else j["name"], "state": GH_STATE.get(j["conclusion"] or j["status"], "failed" if j["conclusion"] else "queued"),
+                      "host": machine(j["runner_name"]) if j.get("runner_name") else None, "on": j.get("labels") or ["GitHub"], "by": f"{(run.get('triggering_actor') or {}).get('login', '?')} @GitHub", "from": "github", "prio": None, "url": j["html_url"],
+                      "submitted": when(j.get("created_at") or run["created_at"]), "started": when(j["started_at"]) if j["status"] != "queued" else None, "ended": when(j["completed_at"])}
+                     for j in (ask(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=50") or {}).get("jobs", []) if j["conclusion"] != "skipped"]
+            if run["status"] == "completed" and found: ENDED[key] = found
+        return found
+    todo = [(repo, run) for l in GITHUB.read_text().splitlines() if re.fullmatch(r"[\w.-]+/[\w.-]+", repo := l.split("#")[0].strip())
+            for run in (ask(f"repos/{repo}/actions/runs?per_page=30") or {}).get("workflow_runs", []) if run["status"] != "completed" or time.time() - when(run["updated_at"]) < 86400]
+    if not todo: return []
+    with cf.ThreadPoolExecutor(6) as ex: return [j for js in ex.map(lambda x: jobs_of(*x), todo) for j in js]
 
 
 def where(a):
@@ -834,8 +1077,8 @@ def screen_url(host):
 
 
 def screen(a):
-    known = [l.split("#")[0].strip() for l in HOSTS.read_text().splitlines()] if HOSTS.exists() else []
-    if a.name not in filter(None, known): sys.exit(f"rack: no machine '{a.name}'. Known: {', '.join(filter(None, known))}")
+    known = hosts_of()
+    if a.name not in known: sys.exit(f"rack: no machine '{a.name}'. Known: {', '.join(known)}")
     hit = screen_url(a.name)
     if not hit: sys.exit(f"rack: {a.name} is not sharing its screen (or is off)")
     if not shutil.which(hit[1][0]): sys.exit(f"rack: {a.name} shares its screen with {hit[0]}, but this machine has no '{hit[1][0]}' command to show it: {hit[1][-1]}")
@@ -846,7 +1089,7 @@ def screen(a):
 UI = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Build pool</title><style>
 :root{color-scheme:light dark;--b:light-dark(#d9dedb,#343a37);--p:light-dark(#fff,#1d211f);--d:light-dark(#58625d,#a3ada8)}*{box-sizing:border-box}
 body{margin:0;padding:20px;font:15px/1.45 system-ui;background:light-dark(#f3f5f4,#131615);color:light-dark(#19201c,#e8ecea);max-width:1180px;margin-inline:auto}
-h1{font-size:20px;margin:0 0 14px}h2{font-size:16px;margin:24px 0 8px}#m{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
+h1{font-size:20px;margin:0 0 14px}#all{margin:-8px 0 14px}h2{font-size:16px;margin:24px 0 8px}#m{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
 .c{background:var(--p);border:1px solid var(--b);border-radius:8px;padding:12px}.c b{display:block}.r{display:grid;grid-template-columns:64px 1fr 40px;gap:8px;align-items:center;font-size:13px}
 meter{width:100%}small{color:var(--d)}.w{overflow:auto;background:var(--p);border:1px solid var(--b);border-radius:8px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 td.y{white-space:normal;min-width:220px}td,th{padding:8px 12px;text-align:left;border-top:1px solid var(--b);white-space:nowrap}th{border:0;color:var(--d);font-weight:500}tr[data-i]{cursor:pointer}tr[aria-selected=true]{background:light-dark(#e3efe9,#25342d)}
@@ -854,15 +1097,15 @@ td.y{white-space:normal;min-width:220px}td,th{padding:8px 12px;text-align:left;b
 #s{display:grid;gap:8px}#s .c{border-left:3px solid light-dark(#b26a00,#e8a33d)}.a{margin-top:8px;font-size:13px}.a td{padding:3px 0 3px 8px;text-align:right}.a td:first-child{padding-left:0;text-align:left;width:100%;white-space:normal;overflow-wrap:anywhere}
 button{font:inherit;font-size:13px;margin-top:8px;padding:6px 12px;border:1px solid var(--b);border-radius:6px;background:none;color:inherit;cursor:pointer}
 pre{margin:0;padding:12px;max-height:440px;overflow:auto;font:12.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style>
-<h1>Build pool</h1><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job<th>Machine<th>Priority<th>Time<th>Why it failed<th>Asked by<th>ID</thead><tbody id=j></tbody></table></div>
+<h1>Build pool</h1><p id=all></p><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job<th>Machine<th>Priority<th>Time<th>Why it failed<th>Asked by<th>ID</thead><tbody id=j></tbody></table></div>
 <h2 id=t>Log</h2><div class=w><pre id=l>Pick a job to see its log.</pre></div><script>
 const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null;
 const get=async u=>(await fetch(u)).json(),dur=s=>Math.floor(s/60)+'m '+String(Math.floor(s%60)).padStart(2,'0')+'s';
-async function machines(){try{const d=await get('/api/machines'),a=d.machines;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));
- if(n.error){c.append(e('small','Offline: '+n.error));return c}c.append(e('small',n.phys+' cores ('+n.threads+' threads) · '+n.memTotal.toFixed(0)+' GB memory'));for(const[k,v]of[['CPU',n.cpu],['Memory',n.mem],['Disk',n.diskUsed]]){const r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:100,high:80,low:70,optimum:0,value:v});g.ariaLabel=k;r.append(e('span',k),g,e('span',Math.round(v)+'%'));c.append(r)}
- c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}))}finally{setTimeout(machines,12000)}}
+async function machines(){try{const d=await get('/api/machines'),a=d.machines;$('all').textContent=d.total;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));
+ if(n.error){c.append(e('small','Offline: '+n.error));return c}c.append(e('small',n.phys+' cores ('+n.threads+' threads) · '+n.memTotal.toFixed(0)+' GB memory'));if(n.model)c.append(e('br'),e('small',n.model));if(n.power){const best=Math.max(...a.map(x=>x.power||0)),r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:best,value:n.power});g.ariaLabel='Power';r.title='One core: '+n.core+' points';r.append(e('span','Power'),g,e('span',String(n.power)));c.append(r)}for(const[k,v]of[['CPU',n.cpu],['Memory',n.mem],['Disk',n.diskUsed]]){const r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:100,high:80,low:70,optimum:0,value:v});g.ariaLabel=k;r.append(e('span',k),g,e('span',Math.round(v)+'%'));c.append(r)}
+ c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));for(const d of n.disks)c.append(e('br'),e('small',d.at+': '+d.free+' of '+d.total+' GB free'));if(n.off)c.append(e('br'),e('small','Takes no jobs yet'));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}))}finally{setTimeout(machines,12000)}}
 async function jobs(){try{const a=await get('/api/jobs');$('j').replaceChildren(...a.map(j=>{const r=e('tr');if(!j.from){r.dataset.i=j.id;r.tabIndex=0;r.ariaSelected=j.id===sel;r.onclick=()=>{sel=j.id;jobsNow();log()};r.onkeydown=k=>{if(k.key==='Enter')r.onclick()}}
- r.append(e('td',j.state,j.state),e('td',j.name),e('td',j.host||'waiting for '+j.on.join('/')),e('td',j.prio||'normal',j.prio==='high'?'running':''),e('td',dur(j.took)),e('td',j.why,'y'),e('td',j.by),e('td',j.id));return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
+ r.append(e('td',j.state,j.state),e('td',j.name),e('td',j.host||'waiting for '+j.on.join('/')),e('td',j.prio||(j.url?'':'normal'),j.prio==='high'?'running':''),e('td',dur(j.took)),e('td',j.why,'y'),e('td',j.by),e('td',j.url?'':j.id));if(j.url?.startsWith('https://')){const l=e('a','Open on GitHub');l.href=j.url;l.target='_blank';l.rel='noopener';r.lastChild.append(l)}return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
 const jobsNow=jobs;async function log(){if(!sel)return;try{const d=await get('/api/log?id='+encodeURIComponent(sel)),p=$('l'),end=p.scrollTop+p.clientHeight>p.scrollHeight-30;$('t').textContent='Log: '+d.name+' '+sel;p.textContent=d.text||'(nothing yet)';if(end)p.scrollTop=p.scrollHeight}catch{}}
 machines();jobs();setInterval(jobs,3000);setInterval(log,2000)</script></html>"""
 
@@ -886,12 +1129,14 @@ def ui(a):
             time.sleep(.1)
         return cache[key][1]
     def pool():
-        nodes = machines(a); hist = sample(nodes); out = []
+        nodes = machines(a); hist = sample(nodes); out = []; fast = speeds()
         for n in nodes:
             if "error" in n: out.append({"host": n["host"], "error": n["error"]}); continue
-            cpu, mem = used(n); out.append({"host": n["host"], "cpu": cpu, "mem": mem, "disk": n["disk_free"] // 1024, "slots": slots(n, a), "diskTotal": n["disk_total"] // 1024, "diskUsed": 100 - 100 * n["disk_free"] / (n["disk_total"] or n["disk_free"] or 1),
-                                            "phys": n["phys"], "threads": n["cores"], "memFree": n["mem_free"] / 1024, "memTotal": n["mem_total"] / 1024, "busy": by_hand(n), "apps": apps(n)})
-        return {"machines": out, "attention": suspects(nodes, all_jobs(), hist)}
+            cpu, mem = used(n); out.append({"host": n["host"], "cpu": cpu, "mem": mem, "disk": round(n["disk_free"] * GB), "slots": slots(n, a), "diskTotal": round(n["disk_total"] * GB), "diskUsed": 100 - 100 * n["disk_free"] / (n["disk_total"] or n["disk_free"] or 1),
+                                            "phys": n["phys"], "threads": n["cores"], "memFree": n["mem_free"] / 1024, "memTotal": n["mem_total"] / 1024, "busy": by_hand(n), "apps": apps(n), "off": n.get("off"), "disks": [{"at": d["at"], "free": round(d["free"] * GB), "total": round(d["total"] * GB)} for d in n["disks"]],
+                                            "model": n["model"], "power": fast.get(n["host"], {}).get("all"), "core": fast.get(n["host"], {}).get("one")})
+        out[1:] = sorted(out[1:], key=lambda x: -(x.get("power") or 0))  # the strongest first, after this machine
+        return {"nodes": [{"host": n["host"], "jobs": n.get("jobs", [])} for n in nodes], "machines": out, "total": total_line(nodes), "attention": suspects(nodes, all_jobs(), hist)}
     def watch():
         while True:
             try: cached("m", 10, pool)
@@ -900,7 +1145,8 @@ def ui(a):
     threading.Thread(target=watch, daemon=True).start()
     def joblist():
         js = all_jobs()[-60:] + cached("else", 20, elsewhere)
-        keep = ("id", "state", "name", "host", "on", "by", "from", "prio")
+        js += others(cached("m", 10, pool)["nodes"], js) + cached("github", 30, github_jobs)
+        keep = ("id", "state", "name", "host", "on", "by", "from", "prio", "url")
         return [{**{k: j.get(k) for k in keep}, "why": j.get("why") or reason(j) if not j.get("from") else "", "took": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}
                 for j in sorted(js, key=lambda j: (j["state"] not in OPEN, -j["submitted"]))]
     class H(BaseHTTPRequestHandler):
@@ -932,7 +1178,7 @@ def ui(a):
 
 def jobs(a):
     js = all_jobs()
-    if a.everywhere: js = sorted(js + elsewhere(), key=lambda j: j["submitted"])
+    if a.everywhere: js += elsewhere(); js = sorted(js + others(machines(a), js) + github_jobs(), key=lambda j: j["submitted"])
     show = [j for j in js if j["state"] in OPEN] if a.open else js[-20:]
     out(a, [{**public(j), "why": reason(j) if not j.get("from") else ""} for j in show], "\n".join(line(j) + (f"\n{'':<16}{x}" if not j.get("from") and (x := reason(j)) else "") for j in show) or "no jobs"); return 0
 
@@ -968,9 +1214,11 @@ def status(a):
     for n in nodes:
         if "error" in n: print(f"{n['host']:<14}{'':>59}  DOWN: {n['error']}"); continue
         cpu, mem = used(n); state = too_busy(n, a, n["host"] == "this machine") or "ready"
-        print(f"{n['host']:<14}{n['phys']:>5}/{n['cores']:<3}{cpu:>5.0f}%{mem:>7.0f}%{n['mem_free'] / 1024:>8.1f} / {n['mem_total'] / 1024:.0f} GB{n['disk_free'] / 1024:>11.0f} / {n['disk_total'] / 1024:.0f} GB"
+        print(f"{n['host']:<14}{n['phys']:>5}/{n['cores']:<3}{cpu:>5.0f}%{mem:>7.0f}%{n['mem_free'] / 1024:>8.1f} / {n['mem_total'] / 1024:.0f} GB{n['disk_free'] * GB:>11.0f} / {n['disk_total'] * GB:.0f} GB"
               f"{slots(n, a):>7}  {state}")
-    return 0
+    for n in nodes:
+        if n.get("disks"): print(f"{n['host']} also has{more_disks(n)[1:]}")
+    print(total_line(nodes)); return 0
 
 
 def pick(a):
@@ -1012,11 +1260,13 @@ def main():
     q = s.add_parser("priority"); q.set_defaults(f=priority); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("level", choices=list(PRIO))
     q = s.add_parser("screen"); q.set_defaults(f=screen); q.add_argument("name")
     q = s.add_parser("ui"); q.set_defaults(f=ui); q.add_argument("--port", type=int, default=8790)
-    q = s.add_parser("jobs"); q.set_defaults(f=jobs); q.add_argument("--json", action="store_true"); q.add_argument("--everywhere", action="store_true", help="also jobs other machines submitted"); q.add_argument("--open", action="store_true", help="only queued and running")
+    q = s.add_parser("jobs"); q.set_defaults(f=jobs); q.add_argument("--json", action="store_true"); q.add_argument("--everywhere", action="store_true", help="also jobs other machines submitted, and GitHub Actions"); q.add_argument("--open", action="store_true", help="only queued and running")
     q = s.add_parser("wait"); q.set_defaults(f=wait); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("--timeout", type=float, default=150); q.add_argument("--lines", type=int, default=15)
     q = s.add_parser("logs"); q.set_defaults(f=logs); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("--lines", type=int, default=60); q.add_argument("--all", action="store_true")
     q = s.add_parser("cancel"); q.set_defaults(f=cancel); q.add_argument("--json", action="store_true"); q.add_argument("id")
     q = s.add_parser("_job"); q.set_defaults(f=job_main); q.add_argument("id")
+    q = s.add_parser("speed", help="how strong each machine is"); q.set_defaults(f=speed); q.add_argument("name", nargs="?"); q.add_argument("--json", action="store_true"); q.add_argument("--show", action="store_true", help="last results, measure nothing")
+    q.add_argument("--seconds", type=int, default=4, help="processor seconds per test (4)")
     s.add_parser("hook").set_defaults(f=hook)
     s.add_parser("install").set_defaults(f=install)
     s.add_parser("uninstall").set_defaults(f=lambda a: install(a, on=False))

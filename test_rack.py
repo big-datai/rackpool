@@ -61,6 +61,11 @@ class Rack(unittest.TestCase):
         self.hosts("a", down=["dead"])
         self.assertIn("DOWN", self.rack("status").stdout)
         self.assertEqual(self.rack("pick").stdout.strip(), "a")
+    def test_machine_that_is_only_shown(self):
+        self.hosts("a", "b"); f = self.d / "hosts"; f.write_text("a off   # being set up\nb\n")
+        r = self.rack("status").stdout; self.assertRegex(r, r"(?m)^a .*takes no jobs"); self.assertRegex(r, r"(?m)^b .*ready"); self.assertEqual(self.rack("pick").stdout.strip(), "b")
+        self.assertEqual(self.rack("auto", "--on", "a", "--busy", "101", "--wait", "0", "--", "true").returncode, 75); self.assertIn("running on b", self.rack("auto", "--busy", "101", "--near", "-1", "--", "true").stderr)
+        f.write_text("a of\n"); self.assertIn("one name per line", self.rack("status").stderr)
     def test_all_down(self):
         self.hosts(down=["dead"]); self.assertEqual(self.rack("run", "--", "true").returncode, 75)
     def test_runs_commit_not_working_tree(self):
@@ -294,6 +299,100 @@ class Rack(unittest.TestCase):
         ps.write_text(f" {mine} 1 {mine} 9:00 /bin/sh\n 21 {mine} 21 01:00 /x/xcodebuild\n" + by_hand); self.assertEqual(self.hand("where", "s").returncode, 1)  # rack's own and one by hand
         mark.unlink(); (self.farm / "a/.rack/run/999999").touch(); ps.write_text(" 21 999999 999999 01:00 /x/xcodebuild\n")
         self.assertEqual(self.hand("where", "s").returncode, 1); self.assertFalse((self.farm / "a/.rack/run/999999").exists())   # a leftover mark hides nothing
+    def test_github_runner_makes_a_machine_busy(self):
+        self.hosts("a", "b"); (self.farm / "a/bin").mkdir(); worker = self.farm / "a/bin/Runner.Worker"; shutil.copy(shutil.which("sleep"), worker); worker.chmod(0o755)
+        self.assertRegex(self.rack("status").stdout, r"(?m)^b .*ready")
+        src = pathlib.Path(RACK).read_text(); x = "  ps -A -o pid=,ppid=,etime=,comm= | awk"; self.assertEqual(src.count(x), 1)
+        self.exe(self.d / "rack-gh", src.replace(x, '  cat "$HOME/ps" 2>/dev/null | awk').replace("p.set_defaults(busy=80)", "p.set_defaults(busy=101)"))
+        def rack(*a): return subprocess.run([sys.executable, self.d / "rack-gh", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *a], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=240)
+        ps = self.farm / "a/ps"; ps.write_text(" 5 1 1:00:00 /Users/x/actions runner/bin/Runner.Listener\n 7 5 03:10 /Users/x/actions runner/bin/Runner.Worker\n")
+        self.assertRegex(rack("status").stdout, r"(?m)^a .*a GitHub Actions job is running there, 3 min \(process 7\)"); self.assertEqual(rack("pick").stdout.strip(), "b")
+        r = rack("auto", "--on", "a", "--busy", "101", "--wait", "0", "--", "true"); self.assertEqual(r.returncode, 75, r.stderr)
+        ps.write_text(""); win = self.d / "tasklist.exe"; self.exe(win, "#!/bin/sh\necho '\"Runner.Worker.exe\",\"4242\",\"Services\",\"0\",\"90,000 K\"'\n"); wsl = self.d / "rack-gh"; had = wsl.read_text()
+        self.exe(wsl, had.replace("/mnt/c/Windows/System32/tasklist.exe", str(win))); self.assertRegex(rack("status").stdout, r"(?m)^a .*a GitHub Actions job is running there \(process 4242\)")   # a runner on the Windows side of WSL
+        self.exe(win, "#!/bin/sh\necho 'INFO: No tasks are running which match the specified criteria.'\n"); self.assertRegex(rack("status").stdout, r"(?m)^a .*ready"); self.exe(wsl, had)
+        ps.write_text(" 5 1 1:00:00 /Users/x/bin/Runner.Listener\n"); self.assertRegex(rack("status").stdout, r"(?m)^a .*ready")   # waiting for work
+        self.assertEqual(rack("auto", "--on", "a", "--busy", "101", "--wait", "0", "--", "true").returncode, 0)
+    def test_real_runner_process_is_seen_unless_we_run_inside_it(self):
+        self.hosts("a"); worker = self.d / "Runner.Worker"; shutil.copy(os.path.realpath(sys.executable), worker) if sys.platform.startswith("linux") else self.skipTest("copies the python program")
+        env = {**self.env, "PYTHONHOME": sys.base_prefix}
+        p = subprocess.Popen([worker, "-c", "print(1, flush=True); import time; time.sleep(600)"], env=env, stdout=subprocess.PIPE); self.addCleanup(p.stdout.close); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
+        self.assertIn(f"process {p.pid})", self.rack("status").stdout); p.kill(); p.wait()
+        r = subprocess.run([worker, "-c", f"import subprocess; subprocess.run([{sys.executable!r}, {RACK!r}, 'status'], env={self.env!r})"], env=env, cwd=self.repo, capture_output=True, text=True)
+        self.assertRegex(r.stdout, "(?m)^a "); self.assertNotIn("GitHub", r.stdout)
+    def test_totals_and_other_disks(self):
+        self.hosts("a", down=["dead"]); m = self.lib(); base = "cores=8\nphys=4\nmem_total=16384\nmem_free=8192\nac=1\nidle=9\ndisk_free=102400\ndisk_total=204800\n"
+        n = [{"host": "x", **m.parse(base + "disk 51200 102400 /Volumes/Big disk=1")}, {"host": "y", **m.parse(base)}, {"host": "z", "error": "off"}]
+        self.assertEqual(n[0]["disks"], [{"at": "/Volumes/Big disk=1", "free": 51200, "total": 102400}])
+        self.assertEqual(m.total(n), {"machines": 2, "of": 3, "phys": 8, "threads": 16, "power": 0, "mem_total": 32, "mem_free": 16, "disk_total": 512000 * m.GB, "disk_free": 256000 * m.GB})
+        self.assertEqual(m.total_line(n), "2 of 3 machines (the rest are offline): 8 cores (16 threads), memory 16 GB free of 32, disk 268 GB free of 537")
+        self.assertRegex(self.rack("status").stdout, r"2 of 3 machines"); self.assertRegex(self.rack("why").stdout, r"2 of 3 machines"); self.assertEqual(json.loads(self.rack("status", "--json").stdout)["total"]["of"], 3)
+    def disks(self, system, home, table):
+        """What the probe prints for a given df table."""
+        b = self.d / "dfbin"; b.mkdir(exist_ok=True); self.exe(b / "uname", f"#!/bin/sh\necho {system}")
+        head = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        (self.d / "home.df").write_text(head + home); (self.d / "all.df").write_text(head + table)
+        self.exe(b / "df", f"#!/bin/sh\n[ $# = 2 ] && cat {self.d}/home.df || cat {self.d}/all.df\n")
+        src = self.lib().PROBE; part = src[src.index("df -Pkl"):src.index("# pid, time since start")]
+        return subprocess.run(["sh", "-c", part], env={**self.env, "PATH": f"{b}:{self.env['PATH']}"}, capture_output=True, text=True).stdout.splitlines()
+    def test_each_disk_counts_once(self):
+        gb = 1048576
+        home = f"/dev/disk3s5 {900 * gb} 1 {100 * gb} 90% /System/Volumes/Data\n"
+        self.assertEqual(self.disks("Darwin", home, f"/dev/disk3s1s1 {900 * gb} 1 {100 * gb} 9% /\n{home}map auto_home 0 0 0 100% /System/Volumes/Data/home\n/dev/disk7s1 {20 * gb} 1 {2 * gb} 9% /Library/Developer/CoreSimulator/Volumes/iOS\n"), [])
+        home = f"/dev/mapper/vg-root {250 * gb} 1 {100 * gb} 9% /\n"
+        self.assertEqual(self.disks("Linux", home, home + f"tmpfs {8 * gb} 0 {8 * gb} 0% /dev/shm\n/dev/loop3 {2 * gb} 1 0 100% /snap/core\n/dev/sda1 {500000} 1 9 1% /boot/efi\n/dev/sdb1 {900 * gb} 1 {300 * gb} 9% /mnt/big disk\n/dev/sdb1 {900 * gb} 1 {300 * gb} 9% /srv\n"), ["disk 307200 921600 /mnt/big disk"])
+    def test_two_computers_share_one_line(self):
+        """A second computer with its own rack and its own jobs, sending to the same worker."""
+        self.hosts("a"); out, go = self.d / "order", self.d / "go"; other = {**self.env, "HOME": str(self.d / "home2"), "RACK_BY": "second agent"}; (self.d / "home2").mkdir()
+        self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3", "j4")})
+        self.exe(self.d / "rack2", pathlib.Path(RACK).read_text().replace('socket.gethostname()', '"second.local"'))
+        def second(*x): return subprocess.run([sys.executable, self.d / "rack2", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *x], cwd=self.repo, env=other, capture_output=True, text=True, timeout=240)
+        first = self.job("j1", "--by", "first agent").stdout.strip(); self.wait_for(out); line = self.farm / "a/.rack/queue"
+        def lined(n):
+            for _ in range(600):
+                if line.exists() and len(list(line.glob("[!.]*"))) >= n: return
+                time.sleep(.1)
+            self.fail("nobody stands in line")
+        two = second("submit", "j2").stdout.strip(); lined(1); time.sleep(1.1); three = self.job("j3").stdout.strip(); lined(2); time.sleep(1.1); four = second("submit", "j4", "--priority", "high").stdout.strip(); lined(3)
+        seen = {j["name"]: j for j in json.loads(self.rack("jobs", "--everywhere", "--json").stdout)}; self.assertEqual((seen["j2"]["state"], seen["j2"]["by"]), ("queued", "second agent @second")); self.assertEqual(len(seen), 4)
+        seen = {j["name"]: j for j in json.loads(second("jobs", "--everywhere", "--json").stdout)}; self.assertEqual((seen["j1"]["state"], seen["j1"]["host"]), ("running", "a")); self.assertIn("first agent @", seen["j1"]["by"])
+        self.assertRegex(second("why").stdout, r"job   j1, 0 min, by first agent @"); self.assertRegex(second("why").stdout, r"Queue: .*j3")
+        go.touch(); self.assertEqual([self.rack("wait", first, "--timeout", "200").returncode, second("wait", two, "--timeout", "200").returncode, self.rack("wait", three, "--timeout", "200").returncode, second("wait", four, "--timeout", "200").returncode], [0] * 4)
+        self.assertEqual(out.read_text().split(), ["j1", "j4", "j2", "j3"]); self.assertEqual(list(line.iterdir()), []); self.assertEqual(list((self.farm / "a/.rack/run").iterdir()), [])
+    def test_line_rules(self):
+        self.hosts("a"); m = self.lib(); j = lambda k, age, prio="normal", ok=True, state="queued": {"key": k, "age": age, "prio": prio, "ok": ok, "state": state}; t = {"key": "me", "prio": "normal"}; me = j("me", 10)
+        for want, line in ((True, []), (True, [me, j("x", 5)]), (False, [me, j("x", 20)]), (True, [me, j("x", 20, "low")]), (False, [me, j("x", 5, "high")]), (True, [me, j("x", 20, ok=False)]), (True, [me, j("x", 20, state="running")]), (False, [j("x", 0)]), (True, None)):
+            self.assertEqual(m.our_turn(line, t), want, line)
+        old = self.farm / "a/.rack/queue/gone"; old.parent.mkdir(parents=True); old.write_text('5\n{"id": "x", "key": "gone", "name": "n", "prio": "high", "ok": true}\n'); os.environ.update(PATH=self.env["PATH"], FARM=self.env["FARM"])
+        self.assertEqual([x["key"] for x in m.ticket("a", "look", t)], ["gone"]); os.utime(old, (time.time() - 300,) * 2)
+        self.assertEqual(m.ticket("a", "look", t), []); self.assertFalse(old.exists())      # its sender is gone, so its place is too
+        self.assertIsNone(m.ticket("nosuch", "look", t))
+    def test_speed_is_measured_kept_and_used(self):
+        self.hosts("a", "b", down=["dead"]); m = self.lib(); m.SPEEDS = self.d / "home/.rack/speed.json"
+        r = self.rack("speed", "--seconds", "1", "--json"); rows = {x["host"]: x for x in json.loads(r.stdout)}; self.assertEqual(r.returncode, 1); self.assertIn("refused", rows["dead"]["problem"])
+        for h in ("this machine", "a", "b"): self.assertGreater(rows[h]["all"], 0); self.assertGreater(rows[h]["one"], 0); self.assertTrue(rows[h]["model"] or sys.platform != "linux")
+        known = m.speeds(); known["a"].update(all=300, one=100); known["b"].update(all=900, one=300); known["this machine"].update(all=600, cpu=80); m.SPEEDS.write_text(json.dumps(known))
+        out = self.rack("speed", "--show").stdout; self.assertEqual([l.split()[0] for l in out.splitlines()[1:4]], ["b", "this", "a"]); self.assertRegex(out, r"(?m)^a +300 +33% +100 "); self.assertIn("this machine was 80% busy", out)
+        node = lambda h, idle=100, cores=8: {"host": h, "idle": idle, "cores": cores, "mem_free": 1}
+        self.assertEqual([n["host"] for n in m.strongest([node("a"), node("new", cores=4), node("b")])], ["b", "new", "a"])     # new: 4 threads at the pool's usual speed
+        self.assertEqual([n["host"] for n in m.strongest([node("a"), node("b", idle=20)])], ["a", "b"])                       # strong but busy
+        self.assertEqual(self.rack("pick").stdout.strip(), "b"); self.assertIn("power 1800 points", self.rack("status").stdout); self.assertEqual(self.rack("speed", "nosuch").returncode, 1)
+        self.routes(s={"on": ["a", "b"], "run": 'basename "$HOME"'}); i = self.job("s").stdout.strip(); self.assertIn("\nb\n", self.rack("wait", i, "--timeout", "200").stdout)
+        self.assertEqual(self.rack("speed", "a", "--seconds", "1").returncode, 0); self.assertEqual(m.speeds()["b"]["all"], 900)   # only the named one is measured again
+    def test_github_jobs_show_next_to_ours(self):
+        self.hosts("a"); self.exe(self.d / "bin/gh", f"#!/bin/sh\necho \"$2\" >> {self.d}/asked\ncase $2 in */jobs*) cat {self.d}/${{2##*runs/}}.json 2>/dev/null || cat {self.d}/jobs.json;; repos/o/r/*) cat {self.d}/runs.json;; *) echo 'HTTP 404' >&2; exit 1;; esac\n")
+        iso = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago)); url = "https://github.com/o/r/actions/runs/1/job/1"
+        run = {"id": 1, "name": "tests", "status": "in_progress", "updated_at": iso(60), "created_at": iso(300), "triggering_actor": {"login": "joe"}}
+        job = {"id": 1, "name": "web", "status": "in_progress", "conclusion": None, "runner_name": "pool-a", "labels": ["pool-a"], "created_at": iso(300), "started_at": iso(200), "completed_at": None, "html_url": url}
+        jobs = [job, {**job, "id": 2, "status": "queued", "runner_name": None}, {**job, "id": 3, "status": "completed", "conclusion": "failure", "completed_at": iso(100), "runner_name": "GitHub Actions 5"}, {**job, "id": 4, "status": "completed", "conclusion": "skipped"}]
+        (self.d / "runs.json").write_text(json.dumps({"workflow_runs": [run, {**run, "id": 2, "status": "completed", "updated_at": "2020-01-01T00:00:00Z"}]})); (self.d / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+        look = lambda: json.loads(self.rack("jobs", "--everywhere", "--json").stdout)
+        self.assertEqual(look(), []); self.assertFalse((self.d / "asked").exists())      # nobody asked for GitHub
+        (self.d / "github").write_text("# repos\no/r\nno/access\nbad line; rm\n")
+        got = {j["id"]: j for j in look()}; self.assertEqual({k: (v["state"], v["host"]) for k, v in got.items()}, {"gh-1": ("running", "a"), "gh-2": ("queued", None), "gh-3": ("failed", "GitHub's own")})
+        self.assertEqual((got["gh-1"]["name"], got["gh-1"]["by"], got["gh-1"]["url"]), ("tests: web", "joe @GitHub", url)); self.assertNotIn("runs/2/", (self.d / "asked").read_text())
+        self.assertRegex(self.rack("why").stdout, r"job   tests: web, GitHub Actions, 3 min, by joe"); self.assertIn("HTTP 404", self.rack("jobs", "--everywhere").stderr); self.assertEqual(self.rack("jobs").stdout.strip(), "no jobs")
+        self.exe(self.d / "bin/gh", "#!/bin/sh\necho '<html>'\n"); self.assertEqual(look(), [])      # a broken answer hides only GitHub's jobs
     def test_running_jobs_leave_a_mark(self):
         self.hosts("a"); r = self.auto('ls "$HOME/.rack/run"'); self.assertRegex(r.stdout, r"^\d+\n$"); self.assertEqual(list((self.farm / "a/.rack/run").iterdir()), [])
         r = self.rack("run", "--", 'ls "$HOME/.rack/run"'); self.assertRegex(r.stdout, r"^\d+\n$"); self.assertEqual(list((self.farm / "a/.rack/run").iterdir()), [])

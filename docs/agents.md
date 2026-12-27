@@ -1,0 +1,81 @@
+# One dispatcher for several agents
+
+Several coding agents, on one computer or on several, can use the same machines without getting in each other's way.
+Each computer that sends jobs has its own copy of rack. There is no server: the line for a machine is kept on that machine.
+
+```mermaid
+flowchart LR
+  subgraph A[Computer 1: agent, rack, its own job list and logs]
+    RA[rack submit]
+  end
+  subgraph B[Computer 2: agent, rack, its own job list and logs]
+    RB[rack submit]
+  end
+  subgraph W1[Machine linux]
+    Q1[(line: who waits)] --> S1[slots: who runs]
+  end
+  subgraph W2[Machine mini]
+    Q2[(line: who waits)] --> S2[slots: who runs]
+  end
+  RA -->|SSH: take a place, send code| Q1
+  RA -->|SSH| Q2
+  RB -->|SSH| Q1
+  RB -->|SSH| Q2
+```
+
+A waiting job renews its place in the line every few seconds. The first one in line whose job fits takes the next free slot and leaves the other lines.
+If a computer that sends jobs goes to sleep or off, its places disappear after two to three minutes and its running jobs are stopped. Everybody else goes on.
+If a machine goes off, only its own line is gone; jobs that may run elsewhere wait in the other lines.
+
+- **One line per machine.** Everybody's named jobs wait there together: higher priority first, then who has waited longest.
+- **No double booking.** A job holds a slot on the machine itself, whoever sent it.
+- **One view.** `rack jobs --everywhere`, `rack why` and the live page show everybody's jobs, with the computer they came from.
+- **Work outside rack** counts as load. rack sees it, but can't stop it from starting. So every agent should send its heavy work through rack.
+
+All senders need this version or a newer one. An older rack respects the slots but doesn't stand in the line.
+The name of a job and who asked for it are visible to everyone who can log in to the machine as the same user. Logs stay on the computer that sent the job.
+
+## Set up a computer that sends jobs
+
+```sh
+git clone https://github.com/big-datai/rackpool.git ~/rackpool
+mkdir -p ~/.local/bin && install -m755 ~/rackpool/rack ~/.local/bin/rack
+~/.local/bin/rack status
+```
+
+If `rack status` lists the machines, you are done. If it says there is no host file, this computer can't log in to them yet.
+The owner of the machines decides about that access, an agent should not add it alone. Either run `./connect-workers.sh <machine>...` here,
+or `./link-pool.sh "<this computer>" "<machine> ..."` on the computer that already has access.
+
+To update later: `git -C ~/rackpool pull`, then the `install` line again.
+
+## Tell the agent
+
+Put this into the `CLAUDE.md` or `AGENTS.md` of each project, or into `~/.claude/CLAUDE.md` for all of them:
+
+```markdown
+## Heavy work goes through rack
+Tests, builds, video work and anything else that takes more than a minute of processor time goes through `~/.local/bin/rack`. Other agents use the same machines.
+- First: `rack status` (machines), `rack jobs --everywhere` (what everybody runs), `rack where <job>` (free or not).
+- Jobs of this project are in `rack.json`: `rack routes` lists them. Start one with `rack submit <job> --by "<who you are>"`. It prints an id at once.
+- `rack wait <id>`: 0 passed, 99 still running (call it again), 75 no machine took it, anything else failed. `rack logs <id>` shows the output.
+- Anything without a name: `rack auto -- '<command>'`. It runs here if there is room, otherwise on another machine, and brings changed files back.
+- Outside a git repo `rack auto` runs the command here, but the others then see it.
+- Slow or stuck: `rack why`. Cancel only your own jobs. Don't stop programs or jobs that somebody else started.
+- `--priority high` only when a person waits for it.
+- If a machine is off or busy, wait or say so. Don't go around rack.
+```
+
+## Name the jobs of a project
+
+Add a `rack.json` to the root of the project's repo and commit it. The names under `on` are those that `rack status` shows:
+
+```json
+{"jobs": {
+  "test":  {"about": "all tests", "on": ["linux", "mini"], "run": "npm test"},
+  "build": {"about": "release build", "on": ["linux"], "run": "npm run build", "out": ["dist"]}
+}}
+```
+
+With several machines under `on`, the job goes to the free one with the most computing power. All settings: [jobs.md](jobs.md).
+rack sends only files known to git and new files that are not ignored. It does not send `.env`, keys or `node_modules`, so a job that needs a key has to stay on the computer that has it (`"here": true`).

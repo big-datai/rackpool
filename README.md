@@ -20,6 +20,7 @@ flowchart LR
 - **Leaves ignored files at home.** `.env` and other git-ignored files are not sent unless a job names them.
 - **Keeps machines from overloading.** Each machine has a few job slots, held by kernel file locks, so a crash frees them.
 - **Queues named jobs.** `rack submit web-test` returns an id at once. Jobs wait their turn, by priority.
+- **Shared by several agents and computers.** They stand in one line per machine and see each other's jobs. See [docs/agents.md](docs/agents.md).
 - **Says what is wrong.** `rack why` lists stuck jobs, slow jobs and programs whose memory keeps growing. It stops nothing by itself.
 - **Works for coding agents.** The job, status and queue commands take `--json`, exit codes are stable, and there is an optional Claude Code hook.
 
@@ -54,6 +55,8 @@ rack status
 ```
 
 If the names in your `~/.ssh/config` already work without a password, write them into that file yourself and skip the script.
+
+Write `off` after a name to show that machine without giving it jobs, for example while you still install things on it.
 
 ## Run something
 
@@ -107,7 +110,28 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.rack.ui.plist
 # remove: launchctl bootout gui/$(id -u)/local.rack.ui, then delete the file
 ```
 
+## Which machine is strongest
+
+Core counts don't tell: one new core can do the work of three old ones. `rack speed` runs the same small calculation on
+every machine, about 10 seconds each, and lists them from strongest to weakest with their memory and processor. 100 points is one core
+of an Intel i7-3770, a desktop from 2012. The result is kept in `~/.rack/speed.json` and shown on the live page. `rack run`,
+`rack pick` and named jobs that may run on several machines then take the one with the most free power. `rack auto` still takes the
+machines in turn.
+
+Measure when the machines are quiet: `rack speed mini` repeats it for one, `rack speed --show` prints the last results.
+
+## GitHub Actions on the same machines
+
+If a [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) works on one of your machines, rack sees when it runs a job, counts the machine as busy and sends nothing
+there until the job ends. GitHub does not know about rack, so it can still start a job next to one of rack's.
+
+To also list those jobs on the live page and in `rack jobs --everywhere`, write the repos into `~/.config/rack/github`, one
+`owner/repo` per line. This needs the [`gh`](https://cli.github.com) program, signed in. Name each runner like the machine (`mini` or `pool-mini`),
+so that rack shows it under the same name. A GitHub job that itself calls rack for the machine it runs on waits for itself: don't do that.
+
 ## With coding agents
+
+To let several agents share the machines, and for the text to put into their `CLAUDE.md`, see [docs/agents.md](docs/agents.md).
 
 `rack install` changes two files of Claude Code: it adds a hook to `~/.claude/settings.json` that sends test, build and
 lint commands through `rack auto`, and a short note to `~/.claude/CLAUDE.md`. The hook leaves deploys, git, migrations, dev
