@@ -271,7 +271,7 @@ class Rack(unittest.TestCase):
     def hand(self, *args):
         """rack that reads each machine's process list from its ~/ps instead of ps, as on a Mac."""
         src = pathlib.Path(RACK).read_text()
-        for x, y in (('[ "$(uname)" = Darwin ] || return 0', ":"), ("ps -A -o pid=,ppid=,pgid=,etime=,comm=", 'cat "$HOME/ps" 2>/dev/null'), ('ps -o args= -p "$p"', 'cat "$HOME/args"')):
+        for x, y in (('[ "$(uname)" = Darwin ] || return 0', ":"), ("ps -A -o pid=,ppid=,pgid=,etime=,comm=", 'cat "$HOME/ps" 2>/dev/null'), ('ps -o args= -p "$p"', 'cat "$HOME/args"'), ("p.set_defaults(busy=80)", "p.set_defaults(busy=101)")):
             self.assertEqual(src.count(x), 1, x); src = src.replace(x, y)
         if not (self.d / "rack-hand").exists(): self.exe(self.d / "rack-hand", src)   # once: a running job reads this file too
         return subprocess.run([sys.executable, self.d / "rack-hand", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *args], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=240)
