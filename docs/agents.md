@@ -44,7 +44,7 @@ mkdir -p ~/.local/bin && install -m755 ~/rackpool/rack ~/.local/bin/rack
 ~/.local/bin/rack status
 ```
 
-If `rack status` lists the machines, you are done. If it says there is no host file, this computer can't log in to them yet.
+If `rack status` lists the other machines, you are done. If it lists only `this machine`, this computer can't log in to the others yet.
 The owner of the machines decides about that access, an agent should not add it alone. Either run `./connect-workers.sh <machine>...` here,
 or `./link-pool.sh "<this computer>" "<machine> ..."` on the computer that already has access.
 
