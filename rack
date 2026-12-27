@@ -129,7 +129,7 @@ cleanup() {
 trap cleanup EXIT; trap 'exit 143' TERM INT HUP
 [ -e "$ws/.git" ] || { git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
 cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq || exit 214
-ws=$(pwd -P); echo "RACKWS=$ws" >&2
+ws=$(pwd -P); cd "$ws"; echo "RACKWS=$ws" >&2   # real path, so jobs print it even when the home folder is a link
 exec 3<&0
 INNER='
 mark=$1 sub=$2 cmd=$3; shift 3

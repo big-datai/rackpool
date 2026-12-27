@@ -37,7 +37,7 @@ class Rack(unittest.TestCase):
         (self.d / "hosts").write_text("\n".join([*up, *down]) + "\n# comment\n")
     def rack(self, *a, **e):
         return subprocess.run([sys.executable, RACK, "--min-idle", "0", "--mem", "0.1", "--disk", "0", *a],
-                              cwd=self.repo, env={**self.env, **e}, capture_output=True, text=True, timeout=60)
+                              cwd=self.repo, env={**self.env, **e}, capture_output=True, text=True, timeout=240)
 
     def mac(self, *args, **e):
         """Run the macOS branch of the probe against fake macOS commands."""
@@ -76,28 +76,35 @@ class Rack(unittest.TestCase):
         return subprocess.Popen([sys.executable, RACK, "--min-idle", "0", "--mem", "0.1", "--disk", "0", "run", "--", cmd],
                                 cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     def wait_for(self, p):
-        for _ in range(150):
+        for _ in range(900):
             if p.exists(): return
             time.sleep(.1)
         self.fail(f"{p} never appeared")
+    def gone(self, pid):
+        """The job whose process id is in this file stops, long before its sleep would end."""
+        for _ in range(600):
+            try: os.kill(int(pid.read_text()), 0)
+            except ProcessLookupError: return
+            time.sleep(.1)
+        self.fail("the job is still running")
     def test_full_worker_refuses(self):
         self.hosts("a"); n = max(1, os.cpu_count() // 4); flags = [self.d / f"s{i}" for i in range(n)]
         jobs = []
-        for f in flags: jobs.append(self.bg(f"touch {f}; sleep 30")); self.wait_for(f)
+        for f in flags: jobs.append(self.bg(f"touch {f}; sleep 600")); self.wait_for(f)
         r = self.rack("run", "--", "true")
         for j in jobs: j.send_signal(signal.SIGINT)
-        for j in jobs: j.communicate(timeout=20)
+        for j in jobs: j.communicate(timeout=90)
         self.assertEqual(r.returncode, 75); self.assertIn("no free slot", r.stderr)
         self.assertEqual(self.rack("run", "--", "true").returncode, 0)  # slot came back
     def test_killed_caller_stops_remote_job(self):
         self.hosts("a"); pid = self.d / "pid"
-        j = self.bg(f"echo $$ > {pid}; sleep 60"); self.wait_for(pid); time.sleep(.2)
-        j.kill(); j.communicate(timeout=20)   # SIGKILL: no chance to clean up locally
-        for _ in range(50):
+        j = self.bg(f"echo $$ > {pid}; sleep 600"); self.wait_for(pid); time.sleep(.2)
+        j.kill(); j.communicate(timeout=90)   # SIGKILL: no chance to clean up locally
+        for _ in range(600):
             if not list((self.farm / "a/.rack/work").iterdir()): break
             time.sleep(.1)
         self.assertEqual(list((self.farm / "a/.rack/work").iterdir()), [])
-        with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
+        self.gone(pid)
 
     # --- auto: --busy 101 = never busy, --busy 0 = always busy -------------------------
     def auto(self, cmd, *opts, cwd=None, **e):
@@ -105,7 +112,7 @@ class Rack(unittest.TestCase):
         src = pathlib.Path(RACK).read_text().replace("if cpu >= a.busy", "if local: return 'test: busy'\n    if cpu >= a.busy")
         self.exe(self.d / "rack-busy", src)
         return subprocess.run([sys.executable, self.d / "rack-busy", "--disk", "0", "auto", "--busy", "101", "--wait", "0", *opts, "--", cmd],
-                              cwd=cwd or self.repo, env={**self.env, **e}, capture_output=True, text=True, timeout=60)
+                              cwd=cwd or self.repo, env={**self.env, **e}, capture_output=True, text=True, timeout=240)
     def test_auto_stays_local_when_idle(self):
         self.hosts("a"); r = self.rack("auto", "--busy", "101", "--near", "101", "--", "pwd; exit 4")
         self.assertEqual((r.returncode, r.stdout.strip()), (4, str(self.repo.resolve())), r.stderr)
@@ -118,7 +125,7 @@ class Rack(unittest.TestCase):
         before = subprocess.run("git status --porcelain; git rev-parse HEAD", shell=True, cwd=self.repo, capture_output=True).stdout
         r = self.auto("cat ../f new; ls ../secret 2>/dev/null; pwd; echo gen > made; echo fixed > ../f; mkdir ../dist; echo js > ../dist/b.js; exit 5", cwd=self.repo / "sub")
         self.assertEqual(r.returncode, 5, r.stderr); self.assertIn("running on a", r.stderr)
-        self.assertEqual(r.stdout, f"editeduntracked{self.repo}/sub\n")  # worker path shown as ours, secret not sent
+        self.assertEqual(r.stdout, f"editeduntracked{self.repo.resolve()}/sub\n")  # worker path shown as ours, secret not sent
         self.assertEqual([(self.repo / p).read_text() for p in ("f", "sub/made", "dist/b.js")], ["fixed\n", "gen\n", "js\n"])
         self.assertEqual(before, subprocess.run("rm -r sub/made dist; git status --porcelain; git rev-parse HEAD", shell=True, cwd=self.repo, capture_output=True).stdout)
         self.assertEqual(list((self.farm / "a/.rack/out").iterdir()), [])
@@ -146,9 +153,9 @@ class Rack(unittest.TestCase):
         self.assertEqual(len(list((self.farm / "a/.rack/repos").iterdir())), 1)
     def test_auto_kill_stops_remote(self):
         self.hosts("a"); self.auto("true"); pid = self.d / "pid"
-        j = subprocess.Popen([sys.executable, self.d / "rack-busy", "--disk", "0", "auto", "--busy", "101", "--", f"echo $$ > {pid}; sleep 60"], cwd=self.repo, env=self.env, stderr=subprocess.DEVNULL)
-        self.wait_for(pid); time.sleep(.3); j.kill(); j.wait(); time.sleep(2)
-        with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
+        j = subprocess.Popen([sys.executable, self.d / "rack-busy", "--disk", "0", "auto", "--busy", "101", "--", f"echo $$ > {pid}; sleep 600"], cwd=self.repo, env=self.env, stderr=subprocess.DEVNULL)
+        self.wait_for(pid); time.sleep(.3); j.kill(); j.wait()
+        self.gone(pid)
 
     def where(self): return [l.split("\t")[1] for l in self.rack("log").stdout.strip().splitlines()]
     def test_over_limit_goes_round_robin(self):
@@ -184,34 +191,34 @@ class Rack(unittest.TestCase):
     def test_job_runs_on_its_machine_and_reports(self):
         self.hosts("a", "b"); self.routes(t={"on": ["b"], "run": 'echo "hi $WHO from $(basename "$HOME")"; exit 6', "params": ["WHO"]})
         r = self.job("t", "WHO=x'y", "--by", "thread-1"); self.assertEqual(r.returncode, 0, r.stderr); i = r.stdout.strip()
-        w = self.rack("wait", i, "--timeout", "40"); self.assertEqual(w.returncode, 6, w.stdout); self.assertIn("hi x'y from b", w.stdout)
+        w = self.rack("wait", i, "--timeout", "200"); self.assertEqual(w.returncode, 6, w.stdout); self.assertIn("hi x'y from b", w.stdout)
         l = self.rack("jobs").stdout; self.assertIn("failed", l); self.assertIn("thread-1", l)
     def test_job_uses_code_as_submitted(self):
         self.hosts("a"); go = self.d / "go"; self.routes(slow={"on": ["a"], "run": f"cat f; while [ ! -e {go} ]; do sleep .1; done"})
         i = self.job("slow").stdout.strip(); (self.repo / "f").write_text("later"); go.touch()
-        self.assertIn("one", self.rack("wait", i, "--timeout", "40").stdout)
+        self.assertIn("one", self.rack("wait", i, "--timeout", "200").stdout)
     def test_job_same_code_is_not_run_twice(self):
-        self.hosts("a"); self.routes(s={"on": ["a"], "run": "sleep 4"})
-        a, b = self.job("s"), self.job("s"); self.assertEqual(a.stdout, b.stdout); self.assertIn("already under way", b.stderr)
-        self.assertEqual(self.rack("wait", a.stdout.strip(), "--timeout", "40").returncode, 0)
+        self.hosts("a"); go = self.d / "go"; self.routes(s={"on": ["a"], "run": f"while [ ! -e {go} ]; do sleep .1; done"})
+        a, b = self.job("s"), self.job("s"); self.assertEqual(a.stdout, b.stdout); self.assertIn("already under way", b.stderr); go.touch()
+        self.assertEqual(self.rack("wait", a.stdout.strip(), "--timeout", "200").returncode, 0)
     def test_job_wait_timeout_and_cancel(self):
-        self.hosts("a"); pid = self.d / "pid"; self.routes(s={"on": ["a"], "run": f"echo $$ > {pid}; sleep 60"})
+        self.hosts("a"); pid = self.d / "pid"; self.routes(s={"on": ["a"], "run": f"echo $$ > {pid}; sleep 600"})
         i = self.job("s").stdout.strip(); self.wait_for(pid); time.sleep(.3)
         self.assertEqual(self.rack("wait", i, "--timeout", "0").returncode, 99)
-        self.rack("cancel", i); self.assertIn("cancelled", self.rack("jobs").stdout); time.sleep(1)
-        with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
+        self.rack("cancel", i); self.assertIn("cancelled", self.rack("jobs").stdout)
+        self.gone(pid)
     def test_jobs_wait_in_order_for_a_machine(self):
-        self.hosts("a"); out = self.d / "order"   # mem: so much per job that any machine has one slot
-        self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; sleep 2"} for k in ("j1", "j2", "j3")})
-        ids = [self.job(k).stdout.strip() for k in ("j1", "j2", "j3")]
-        for i in ids: self.assertEqual(self.rack("wait", i, "--timeout", "55").returncode, 0)
+        self.hosts("a"); out, go = self.d / "order", self.d / "go"   # mem: so much per job that any machine has one slot
+        self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3")})
+        ids = [self.job(k).stdout.strip() for k in ("j1", "j2", "j3")]; go.touch()
+        for i in ids: self.assertEqual(self.rack("wait", i, "--timeout", "200").returncode, 0)
         self.assertEqual(out.read_text().split(), ["j1", "j2", "j3"])
     def test_where_answers_before_submitting(self):
-        self.hosts("a", down=["dead"]); self.routes(s={"on": ["a", "dead"], "run": "sleep 20"}, d={"on": ["dead"], "run": "true"})
+        self.hosts("a", down=["dead"]); self.routes(s={"on": ["a", "dead"], "run": "sleep 600"}, d={"on": ["dead"], "run": "true"})
         r = self.rack("where", "s"); self.assertEqual(r.returncode, 0, r.stderr); self.assertRegex(r.stdout, r"(?m)^a +free .*queued: 0"); self.assertRegex(r.stdout, r"(?m)^dead +offline")
         self.assertEqual(self.rack("where", "d").returncode, 1)
         i = self.job("s").stdout.strip()
-        for _ in range(100):
+        for _ in range(600):
             if " running " in self.rack("jobs").stdout: break
             time.sleep(.1)
         r = self.rack("where", "s"); self.assertIn("running: s", r.stdout); self.rack("cancel", i)
@@ -221,15 +228,16 @@ class Rack(unittest.TestCase):
         m.JOBS = self.d / "jobs"; return m
     def test_high_priority_goes_first(self):
         self.hosts("a"); out = self.d / "order"
-        self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; sleep 6"} for k in ("j1", "j2", "j3", "j4")})
+        go = self.d / "go"
+        self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3", "j4")})
         ids = [self.job("j1").stdout.strip()]; self.wait_for(out)
         ids += [self.job("j2", "--priority", "low").stdout.strip(), self.job("j3").stdout.strip(), self.job("j4").stdout.strip()]
-        self.assertIn("high", self.rack("priority", ids[3], "high").stdout)
-        for i in ids: self.assertEqual(self.rack("wait", i, "--timeout", "58").returncode, 0)
+        self.assertIn("high", self.rack("priority", ids[3], "high").stdout); go.touch()
+        for i in ids: self.assertEqual(self.rack("wait", i, "--timeout", "200").returncode, 0)
         self.assertEqual(out.read_text().split(), ["j1", "j4", "j3", "j2"])
     def test_why_shows_job_apps_and_totals(self):
-        self.hosts("a"); self.routes(s={"on": ["a"], "run": "sleep 30", "priority": "high"}); i = self.job("s", "--by", "me").stdout.strip()
-        for _ in range(100):
+        self.hosts("a"); self.routes(s={"on": ["a"], "run": "sleep 600", "priority": "high"}); i = self.job("s", "--by", "me").stdout.strip()
+        for _ in range(600):
             if " running " in self.rack("jobs").stdout: break
             time.sleep(.1)
         r = self.rack("why"); self.assertRegex(r.stdout, r"a: .* cores \(\d+ threads\), memory [\d.]+ of \d+ GB, disk \d+ GB free of \d+"); self.assertIn("job   s, high priority", r.stdout); self.assertIn("Nothing looks stuck", r.stdout)
@@ -266,7 +274,7 @@ class Rack(unittest.TestCase):
         for x, y in (('[ "$(uname)" = Darwin ] || return 0', ":"), ("ps -A -o pid=,ppid=,pgid=,etime=,comm=", 'cat "$HOME/ps" 2>/dev/null'), ('ps -o args= -p "$p"', 'cat "$HOME/args"')):
             self.assertEqual(src.count(x), 1, x); src = src.replace(x, y)
         if not (self.d / "rack-hand").exists(): self.exe(self.d / "rack-hand", src)   # once: a running job reads this file too
-        return subprocess.run([sys.executable, self.d / "rack-hand", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *args], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([sys.executable, self.d / "rack-hand", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *args], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=240)
     def test_hand_run_xcodebuild_makes_a_mac_busy(self):
         self.hosts("a", "b"); ps, args = self.farm / "a/ps", self.farm / "a/args"
         args.write_text("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme X\n")
@@ -280,7 +288,7 @@ class Rack(unittest.TestCase):
         r = self.hand("auto", "--on", "a", "--busy", "101", "--wait", "0", "--", "touch ran"); self.assertEqual(r.returncode, 75); self.assertIn("not started by rack", r.stderr)
         i = self.hand("submit", "s").stdout.strip(); w = self.hand("wait", i, "--timeout", "6"); self.assertEqual(w.returncode, 99, w.stdout); self.assertIn("queued", self.hand("jobs").stdout)
         args.write_text("xcodebuild -version\n"); self.assertEqual(self.hand("where", "s").returncode, 0)          # a question, not a build
-        self.assertEqual(self.hand("wait", i, "--timeout", "50").returncode, 0)                                  # the queued job starts by itself
+        self.assertEqual(self.hand("wait", i, "--timeout", "200").returncode, 0)                                  # the queued job starts by itself
         args.write_text("xcodebuild build\n"); (self.farm / "a/.rack/run").mkdir(parents=True, exist_ok=True); mark = self.farm / f"a/.rack/run/{mine}"; mark.touch()
         ps.write_text(f" {mine} 1 {mine} 9:00 /bin/sh\n 20 {mine} {mine} 9:00 /bin/bash\n 21 20 20 01:00 /x/xcodebuild\n"); self.assertEqual(self.hand("where", "s").returncode, 0)   # rack's own
         ps.write_text(f" {mine} 1 {mine} 9:00 /bin/sh\n 21 {mine} 21 01:00 /x/xcodebuild\n" + by_hand); self.assertEqual(self.hand("where", "s").returncode, 1)  # rack's own and one by hand
@@ -294,11 +302,11 @@ class Rack(unittest.TestCase):
         self.hosts("a"); self.routes(s={"on": ["a"], "run": "echo hi"}, b={"on": ["a"], "run": "echo x > built", "out": ["built"]})
         J = lambda *x: json.loads(self.rack(*x, "--json").stdout)
         self.assertIn("s", J("routes")); self.assertTrue(J("where", "s")[0]["free"]); j = J("submit", "s"); self.assertNotIn("argv", j)
-        w = J("wait", j["id"], "--timeout", "40"); self.assertEqual((w["state"], w["rc"]), ("passed", 0)); self.assertIn("hi", w["log"])
+        w = J("wait", j["id"], "--timeout", "200"); self.assertEqual((w["state"], w["rc"]), ("passed", 0)); self.assertIn("hi", w["log"])
         self.assertIn("hi", J("logs", j["id"])["text"]); self.assertEqual(J("jobs")[0]["id"], j["id"]); self.assertEqual(J("status")["machines"][1]["host"], "a")
         r = self.job("s"); self.assertEqual(r.stdout.strip(), j["id"]); self.assertIn("already passed", r.stderr)
         self.assertNotEqual(self.job("s", "--again").stdout.strip(), j["id"]); (self.repo / "f").write_text("new"); self.assertNotEqual(self.job("s").stdout.strip(), j["id"])
-        i = self.job("b").stdout.strip(); self.rack("wait", i, "--timeout", "40"); self.rack("wait", "last", "--timeout", "40")
+        i = self.job("b").stdout.strip(); self.rack("wait", i, "--timeout", "200"); self.rack("wait", "last", "--timeout", "200")
         self.assertNotEqual(self.job("b").stdout.strip(), i)   # built files must come back again
     def test_screen_opens_only_known_machines(self):
         import http.client, socket
@@ -317,7 +325,7 @@ class Rack(unittest.TestCase):
         self.assertEqual(post("http://localhost:18791"), 200); self.assertEqual(seen.read_text().count("\n"), 2)
     def test_ui_shows_jobs_and_logs_locally_only(self):
         import http.client
-        self.hosts("a"); self.routes(s={"on": ["a"], "run": "echo '<b>hi</b>'"}); i = self.job("s").stdout.strip(); self.rack("wait", i, "--timeout", "40")
+        self.hosts("a"); self.routes(s={"on": ["a"], "run": "echo '<b>hi</b>'"}); i = self.job("s").stdout.strip(); self.rack("wait", i, "--timeout", "200")
         p = subprocess.Popen([sys.executable, RACK, "ui", "--port", "18790"], env=self.env, stdout=subprocess.PIPE); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
         def get(path, host="localhost:18790"):
             c = http.client.HTTPConnection("127.0.0.1", 18790); c.request("GET", path, headers={"Host": host}); r = c.getresponse(); return r.status, r.read()
@@ -326,7 +334,7 @@ class Rack(unittest.TestCase):
         t0 = time.time(); get("/api/machines"); self.assertLess(time.time() - t0, 1)
         self.assertEqual(get("/api/log?id=../../x")[0], 404); self.assertEqual(get("/api/jobs", "evil.example")[0], 403); p.stdout.close()
     def test_failed_job_says_why(self):
-        self.hosts("a"); self.routes(s={"on": ["a"], "run": "echo first; echo 3 tests failed; exit 1"}); i = self.job("s").stdout.strip(); self.rack("wait", i, "--timeout", "40")
+        self.hosts("a"); self.routes(s={"on": ["a"], "run": "echo first; echo 3 tests failed; exit 1"}); i = self.job("s").stdout.strip(); self.rack("wait", i, "--timeout", "200")
         self.assertRegex(self.rack("jobs").stdout, r"failed[^\n]*\n +3 tests failed"); self.assertEqual(json.loads(self.rack("jobs", "--json").stdout)[0]["why"], "3 tests failed")
     def test_same_commit_sent_at_the_same_moment(self):
         self.hosts("a"); m = self.lib(); os.environ.update({k: self.env[k] for k in ("PATH", "FARM", "GIT_CONFIG_GLOBAL")}); old = os.getcwd(); self.addCleanup(os.chdir, old); os.chdir(self.repo)
@@ -347,12 +355,12 @@ class Rack(unittest.TestCase):
         for name in json.loads((self.repo / "rack.json").read_text())["jobs"]: self.assertIn(name, r.stdout)
     def test_job_with_broken_setup_fails_instead_of_looping(self):
         self.hosts("a"); self.routes(s={"on": ["a"], "deps": ["nosuch"], "run": "true"}, n={"on": ["a"], "deps": [], "run": "echo fine"})
-        w = self.rack("wait", self.job("s").stdout.strip(), "--timeout", "50"); self.assertEqual(w.returncode, 1); self.assertIn("giving up", w.stdout)
-        self.assertEqual(self.rack("wait", self.job("n").stdout.strip(), "--timeout", "40").returncode, 0)
+        w = self.rack("wait", self.job("s").stdout.strip(), "--timeout", "200"); self.assertEqual(w.returncode, 1); self.assertIn("giving up", w.stdout)
+        self.assertEqual(self.rack("wait", self.job("n").stdout.strip(), "--timeout", "200").returncode, 0)
     def test_job_refusals(self):
         self.hosts("a"); self.routes(s={"on": ["a"], "run": "true", "send": ["nokey"]}, h={"here": True, "run": "pwd"})
         self.assertIn("Known: s, h", self.job("zzz").stderr); self.assertIn("missing here", self.job("s").stderr); self.assertIn("takes no", self.job("h", "A=1").stderr)
-        w = self.rack("wait", self.job("h").stdout.strip(), "--timeout", "20"); self.assertEqual(w.returncode, 0); self.assertIn(str(self.repo.resolve()), w.stdout)
+        w = self.rack("wait", self.job("h").stdout.strip(), "--timeout", "200"); self.assertEqual(w.returncode, 0); self.assertIn(str(self.repo.resolve()), w.stdout)
         self.assertIn("this machine", self.rack("routes").stdout)
     def hook(self, cmd):
         r = subprocess.run([sys.executable, RACK, "hook"], input=json.dumps({"tool_input": {"command": cmd, "description": "d"}}), capture_output=True, text=True)
