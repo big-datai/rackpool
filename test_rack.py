@@ -359,6 +359,20 @@ class Rack(unittest.TestCase):
         self.assertRegex(second("why").stdout, r"job   j1, 0 min, by first agent @"); self.assertRegex(second("why").stdout, r"Queue: .*j3")
         go.touch(); self.assertEqual([self.rack("wait", first, "--timeout", "200").returncode, second("wait", two, "--timeout", "200").returncode, self.rack("wait", three, "--timeout", "200").returncode, second("wait", four, "--timeout", "200").returncode], [0] * 4)
         self.assertEqual(out.read_text().split(), ["j1", "j4", "j2", "j3"]); self.assertEqual(list(line.iterdir()), []); self.assertEqual(list((self.farm / "a/.rack/run").iterdir()), [])
+    def test_no_machine_idles_while_jobs_wait_for_another(self):
+        """Two senders, two machines with one slot each, five jobs that may run on either."""
+        self.hosts("a", "b"); out, go = self.d / "order", self.d / "go"; other = {**self.env, "HOME": str(self.d / "home2")}; (self.d / "home2").mkdir(); names = [f"j{i}" for i in range(5)]
+        self.routes(**{k: {"on": ["a", "b"], "mem": 1e6, "run": f'echo {k} $(basename "$HOME") >> {out}; while [ ! -e {go} ]; do sleep .1; done'} for k in names})
+        self.exe(self.d / "rack2", pathlib.Path(RACK).read_text().replace('socket.gethostname()', '"second.local"'))
+        def second(*x): return subprocess.run([sys.executable, self.d / "rack2", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *x], cwd=self.repo, env=other, capture_output=True, text=True, timeout=240)
+        rows = lambda: [l.split() for l in out.read_text().splitlines()] if out.exists() else []; lines = lambda h: len(list((self.farm / h / ".rack/queue").glob("[!.]*")))
+        ids = [(send, send("submit", k).stdout.strip()) for k, send in zip(names, (self.rack, second, self.rack, second, self.rack))]
+        for _ in range(900):
+            if len(rows()) == 2 and lines("a") == lines("b") == 3: break
+            time.sleep(.1)
+        self.assertEqual(sorted(h for _, h in rows()), ["a", "b"]); self.assertEqual((lines("a"), lines("b")), (3, 3))   # both work, and the other three wait at both
+        go.touch(); self.assertEqual([send("wait", i, "--timeout", "200").returncode for send, i in ids], [0] * 5)
+        self.assertEqual(sorted(k for k, _ in rows()), names); self.assertEqual((lines("a"), lines("b")), (0, 0))        # each ran once, nobody is left in a line
     def test_line_rules(self):
         self.hosts("a"); m = self.lib(); j = lambda k, age, prio="normal", ok=True, state="queued": {"key": k, "age": age, "prio": prio, "ok": ok, "state": state}; t = {"key": "me", "prio": "normal"}; me = j("me", 10)
         for want, line in ((True, []), (True, [me, j("x", 5)]), (False, [me, j("x", 20)]), (True, [me, j("x", 20, "low")]), (False, [me, j("x", 5, "high")]), (True, [me, j("x", 20, ok=False)]), (True, [me, j("x", 20, state="running")]), (False, [j("x", 0)]), (True, None)):

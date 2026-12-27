@@ -28,6 +28,7 @@ If a computer that sends jobs goes to sleep or off, its places disappear after t
 If a machine goes off, only its own line is gone; jobs that may run elsewhere wait in the other lines.
 
 - **One line per machine.** Everybody's named jobs wait there together: higher priority first, then who has waited longest.
+- **No idle machine while jobs wait.** A job is not tied to one machine: it waits at every machine its `on` list allows and starts on the first that is free. When several are free, it takes the one with the most free computing power.
 - **No double booking.** A job holds a slot on the machine itself, whoever sent it.
 - **One view.** `rack jobs --everywhere`, `rack why` and the live page show everybody's jobs, with the computer they came from.
 - **Work outside rack** counts as load. rack sees it, but can't stop it from starting. So every agent should send its heavy work through rack.
@@ -62,7 +63,7 @@ Tests, builds, video work and anything else that takes more than a minute of pro
 - Anything without a name: `rack auto -- '<command>'`. It runs here if there is room, otherwise on another machine, and brings changed files back.
 - Outside a git repo `rack auto` runs the command here, but the others then see it.
 - Slow or stuck: `rack why`. Cancel only your own jobs. Don't stop programs or jobs that somebody else started.
-- `--priority high` only when a person waits for it.
+- Priority: leave it out (normal). `high` only when a person is waiting for this result right now, or a release that somebody asked for is blocked by it; never to get ahead of another agent. `low` for anything that can wait until the machines are quiet.
 - If a machine is off or busy, wait or say so. Don't go around rack.
 ```
 
