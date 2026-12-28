@@ -380,6 +380,13 @@ def hosts_of():
     return {f[0]: f[1:] == ["off"] for l in HOSTS.read_text().splitlines() if (f := l.split("#")[0].split())} if HOSTS.exists() else {}
 
 
+def new_name(n):
+    """Today's name of a machine that was renamed: a line `old new` in ~/.config/rack/renamed. A name that is still in the hosts file stays."""
+    f = HOSTS.with_name("renamed")
+    if n in hosts_of() or not f.exists(): return n
+    return dict(p for l in f.read_text().splitlines() if len(p := l.split("#")[0].split()) == 2).get(n, n)
+
+
 def survey(only=None):
     if not HOSTS.exists(): sys.exit(f"rack: no host file at {HOSTS}; put one SSH alias per line in it")
     if any(len(f := l.split("#")[0].split()) > 2 or f[1:] not in ([], ["off"], ["here"]) for l in HOSTS.read_text().splitlines()): sys.exit(f"rack: {HOSTS}: one name per line, with `off` after it if the machine takes no jobs")
@@ -995,6 +1002,7 @@ def routes_of(top):
     for name, r in jobs.items():
         if r.get("here", False) not in (True, False, "first", "last"): sys.exit(f"rack: {f}: 'here' of '{name}' is true, \"first\" or \"last\"")
         if r.get("here") is not True and not r.get("on"): sys.exit(f"rack: {f}: '{name}' needs 'on', the machines that may take it")
+        if r.get("on"): r["on"] = list(dict.fromkeys(map(new_name, r["on"])))  # code from before a rename still names the old machine
     return jobs
 
 
@@ -1356,7 +1364,7 @@ def github_jobs():
     def machine(name):
         """A runner named after its machine (`linux`, `pool-linux`) shows as that machine."""
         if name.startswith("GitHub Actions"): return "GitHub's own"
-        return next((h for h in known if name == h or name.endswith("-" + h)), name)
+        name = "-".join([*name.split("-")[:-1], new_name(name.split("-")[-1])]); return next((h for h in known if name == h or name.endswith("-" + h)), name)
     def jobs_of(repo, run):
         key = run["id"], run["updated_at"]; found = ENDED.get(key)
         if found is None:

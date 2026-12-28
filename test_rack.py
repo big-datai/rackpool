@@ -211,6 +211,15 @@ class Rack(unittest.TestCase):
         self.assertEqual(self.rack("wait", i, "--timeout", "0").returncode, 99)
         self.rack("cancel", i); self.assertIn("cancelled", self.rack("jobs").stdout)
         self.gone(pid)
+    def test_renamed_machine_still_gets_jobs_under_its_old_name(self):
+        self.hosts("new", "b"); (self.d / "renamed").write_text("# old new\nold new\nb new\n")
+        self.routes(where={"on": ["old"], "deps": [], "run": "echo ran"}, both={"on": ["new", "old"], "deps": [], "run": "true"}, kept={"on": ["b"], "deps": [], "run": "true"})
+        i = self.rack("submit", "where").stdout.strip(); p = self.rack("wait", i); self.assertEqual(p.returncode, 0, p.stderr)
+        j = json.loads(self.rack("jobs", "--json").stdout)[-1]; self.assertEqual((j["on"], j["host"]), (["new"], "new"))
+        shown = json.loads(self.rack("routes", "--json").stdout)
+        self.assertEqual([shown[k]["on"] for k in ("where", "both", "kept")], [["new"], ["new"], ["b"]])  # a name in use is never replaced
+        (self.d / "renamed").unlink(); self.assertEqual(json.loads(self.rack("routes", "--json").stdout)["where"]["on"], ["old"])
+
     def test_jobs_wait_in_order_for_a_machine(self):
         self.hosts("a"); out, go = self.d / "order", self.d / "go"   # mem: so much per job that any machine has one slot
         self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3")})

@@ -58,6 +58,9 @@ If the names in your `~/.ssh/config` already work without a password, write them
 
 Write `off` after a name to show that machine without giving it jobs, for example while you still install things on it.
 
+Renamed a machine? Put a line `old-name new-name` into `~/.config/rack/renamed` on each computer that sends jobs. Code whose
+`rack.json` still says the old name then keeps working.
+
 ## Run something
 
 ```sh
