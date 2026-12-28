@@ -27,6 +27,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 GB = 1048576 / 1e9  # disks are sold and shown in billions of bytes, memory in 1024s
 BUSY, SETUP_FAILED, NONE_FREE = 213, 214, 75
+HERE = "this machine"
 
 # xcodebuild on a Mac that no rack job is an ancestor of: somebody runs it by hand or from another tool.
 # ~/.rack/run holds one file per running rack job, named after its process. Questions such as -version don't count.
@@ -172,7 +173,7 @@ exit "$rc"
 # Persistent per-slot checkout (slot lock makes it exclusive), so ignored files
 # such as node_modules survive between jobs. $0.. set by the login shell for PATH.
 AUTO = FOREIGN + r"""
-repo=$1 sha=$2 slots=$3 cmd=$4 id=$5 sub=$6 deps=$7 outs=$8 only=$9; shift 9; key=$1 info=$2
+repo=$1 sha=$2 slots=$3 cmd=$4 id=$5 sub=$6 deps=$7 outs=$8 only=$9; shift 9; key=$1 info=$2 alone=$3
 root=$HOME/.rack; mkdir -p "$root/slots" "$root/ws" "$root/out" "$root/run"
 i=0; got=
 while [ "$i" -lt "$slots" ]; do
@@ -181,6 +182,10 @@ while [ "$i" -lt "$slots" ]; do
   i=$((i + 1))
 done
 [ -n "$got" ] && [ -z "$(foreign; github)" ] || exit 213   # after the lock, so jobs keep their order
+if [ -n "$alone" ]; then
+  exec 8>>"$root/slots/alone"
+  perl -e 'use Fcntl ":flock"; open(F,">&=8") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)' || exit 213
+fi
 bare=$root/repos/$repo; ws=$root/ws/$repo-$i; mark=$root/out/$id.mark
 job= watch=
 cleanup() {
@@ -207,8 +212,8 @@ done
 rm -f "$mark.log"; : >"$mark"; sleep 0.05; cd "$sub" || exit 214
 exec "${SHELL:-/bin/sh}" -c "$cmd"'
 eval "set -- $deps"
-perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc 'exec "$@"' rack sh -c "$INNER" rack "$mark" "$sub" "$cmd" "$@" </dev/null 3<&- 9>&- & job=$!; printf "%s\n%s\n" "$(date +%s)" "$info" >"$root/run/$job"
-perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >/dev/null 2>&1 9>&- & watch=$!
+perl -e 'setpgrp; exec @ARGV' "${SHELL:-/bin/sh}" -lc 'exec "$@"' rack sh -c "$INNER" rack "$mark" "$sub" "$cmd" "$@" </dev/null 3<&- 8>&- 9>&- & job=$!; printf "%s\n%s\n" "$(date +%s)" "$info" >"$root/run/$job"
+perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >/dev/null 2>&1 8>&- 9>&- & watch=$!
 wait "$job"; rc=$?
 [ -e "$mark" ] || exit "$rc"
 cd "$ws"
@@ -282,7 +287,8 @@ def tag(cmd):
 
 def ticket(host, what, t):
     """Take or refresh our place in that machine's line, or drop it. Returns what is on its board, None when it did not answer."""
-    try: p = subprocess.run([*SSH, host, remote(TICKET, what, t["key"], json.dumps(t))], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    args = [what, t["key"], json.dumps(t)]
+    try: p = subprocess.run(["sh", "-c", TICKET, "rack", *args] if host == HERE else [*SSH, host, remote(TICKET, *args)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired: return None
     return board(p.stdout) if p.returncode == 0 else None
 
@@ -464,6 +470,13 @@ def local_slot(n, a):
     return None
 
 
+def lock_alone():
+    """Held by the one job on this computer that wants no other such job beside it, whoever sent it. None when somebody has it."""
+    f = open(pathlib.Path.home() / ".rack/slots/alone", "a")
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return f
+    except BlockingIOError: f.close()
+
+
 LOG = pathlib.Path.home() / ".rack/log.tsv"
 
 
@@ -511,7 +524,10 @@ def run_local(cmd):
     if os.environ.get("RACK") != "off": leave_mark(p.pid, t)  # RACK=off = by hand
     try: rc = p.wait()
     except KeyboardInterrupt:
-        os.killpg(p.pid, signal.SIGTERM); return 130
+        os.killpg(p.pid, signal.SIGTERM)  # and stay until it is gone: the next job starts when we let go
+        try: p.wait(15)
+        except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL)
+        return 130
     finally:
         try: mark.unlink()
         except FileNotFoundError: pass
@@ -571,7 +587,7 @@ setup_failed = {}
 
 def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
     id_ = uuid.uuid4().hex[:12]; ws = [None]
-    p = subprocess.Popen([*SSH, n["host"], remote(AUTO, repo, sha, slots(n, a), cmd, id_, sub, shlex.join(deps), shlex.join(a.out), "only" if a.only_out else "", t["key"], json.dumps(t))],
+    p = subprocess.Popen([*SSH, n["host"], remote(AUTO, repo, sha, slots(n, a), cmd, id_, sub, shlex.join(deps), shlex.join(a.out), "only" if a.only_out else "", t["key"], json.dumps(t), "alone" if a.alone else "")],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     known = threading.Event()
     def pump(src, dst, err):
@@ -602,13 +618,13 @@ def auto(a):
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not command: sys.exit("rack: nothing to run")
     cmd = command[0] if len(command) == 1 else shlex.join(command)
-    if os.environ.get("RACK") == "off": return run_local(cmd)
+    if os.environ.get("RACK") == "off": job_state(state="running", host=HERE, started=time.time()); return run_local(cmd)
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
     shippable = bool(top) and not os.path.exists(os.path.join(top, ".rack-local")) and HOSTS.exists() and \
         subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode == 0
-    a.on = [h for x in a.on or [] for h in x.split(",")]
-    if a.on:
-        if not shippable: sys.exit("rack: --on needs a git repo with a commit (and no .rack-local)")
+    a.on = [h for x in a.on or [] for h in x.split(",") if h]
+    if a.on or a.here:
+        if a.on and not shippable: sys.exit("rack: --on needs a git repo with a commit (and no .rack-local)")
         a.remote = True
     t, lined = tag(cmd), set()   # lined: machines where we stand in line
     def leave():
@@ -620,15 +636,32 @@ def auto(a):
 def auto_loop(a, cmd, top, shippable, t, lined, leave):
     broken = {}; sha, deadline, skip, told = None, time.time() + a.wait, set(), False
     while True:
-        me = {"host": "this machine", "error": "pinned"} if a.on else probe_local()
+        me = {"host": HERE, "error": "pinned"} if a.on and not a.here else probe_local()
         why = too_busy(me, a, local=True); start = time.time()
+        if os.environ.get("RACK_JOB"): t["prio"] = (load(pathlib.Path(os.environ["RACK_JOB"])) or t).get("prio") or t["prio"]  # `rack priority` may have changed it
         def here(note=None):
             lock = local_slot(me, a)
             if not lock: return None
             with lock: return record("here", start, run_local(cmd), cmd)
-        roomy = not a.on and "error" in me or (not why and max(used(me)) <= a.near)
+        def at_home(most):
+            """A named job on this computer, in one line with what others send here. None when it can't start now."""
+            no = by_hand(me) or a.here != "only" and ("error" in me or max(used(me)) >= most)
+            seen = ticket(HERE, "take", {**t, "ok": not no}); lined.add(HERE)
+            if no or not our_turn(seen, t): return None
+            lock = local_slot(me, a)
+            if not lock: return None
+            with lock:
+                alone = None if a.shared else lock_alone()
+                if not alone and not a.shared: return None
+                leave(); job_state(state="running", host=HERE, started=time.time())
+                if a.sha: job_state(tree=git("rev-parse", snapshot(top, a.send) + "^{tree}"))  # it runs in your folder, which may have changed while it waited
+                try: return record("here", start, run_local(cmd), cmd)
+                finally:
+                    if alone: alone.close()
+        if a.here in ("first", "only") and (rc := at_home(a.near)) is not None: return rc
+        roomy = not a.on and not a.here and "error" in me or (not a.here and not why and max(used(me)) <= a.near)
         if roomy and (rc := here()) is not None: return rc
-        nodes = [n for n in survey() if n["host"] not in skip and (not a.on or n["host"] in a.on)] if shippable else []
+        nodes = [n for n in survey() if n["host"] not in skip and (not a.on or n["host"] in a.on)] if shippable and a.here != "only" else []
         ready = [n for n in nodes if not too_busy(n, a)]
         if a.on and older_waiting(a.on): ready = []
         seen = {}
@@ -646,16 +679,18 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             say(f"running on {n['host']}"); job_state(state="running", host=n["host"], started=time.time())
             rc = run_remote(n, a, repo, sha, cmd, top, sub, deps, t, leave)
             if rc is not None: return record(n["host"], start, rc, cmd)
-            say(f"{n['host']} could not take the job"); job_state(state="queued", host=None)
-            broken[n["host"]] = broken.get(n["host"], 0) + (setup_failed.pop(n["host"], 0))
+            failed = setup_failed.pop(n["host"], 0); broken[n["host"]] = broken.get(n["host"], 0) + failed
+            say(f"{n['host']} could not take the job" if failed else f"{n['host']} is full right now"); job_state(state="queued", host=None, started=None)
             if a.on and broken[n["host"]] >= 2: say("setting up the job failed twice; giving up (see above)"); return 1
-        if not why and not a.on and (rc := here()) is not None: return rc  # over 70% but nobody else can: still OK here
+        if a.here in ("first", "last") and (rc := at_home(a.busy)) is not None: return rc
+        if not why and not a.on and not a.here and (rc := here()) is not None: return rc  # over 70% but nobody else can: still OK here
         why = why or "all job slots here are taken"
-        if a.on:
-            if not nodes and not told: say(f"{' / '.join(a.on)} is not a known machine or refused the code"); told = True
-            if not told: say(f"waiting for {' or '.join(a.on)}: {too_busy(nodes[0], a) or 'busy with earlier jobs'}"); told = True
+        if a.on or a.here:
+            names = a.on + [HERE] * bool(a.here)
+            if a.on and not nodes and not told: say(f"{' / '.join(a.on)} is not a known machine or refused the code"); told = bool(not a.here)
+            if not told: say(f"waiting for {' or '.join(names)}: {(too_busy(nodes[0], a) if nodes else by_hand(me)) or 'busy with earlier jobs'}"); told = True
             if time.time() >= deadline:
-                say(f"{' / '.join(a.on)} did not take the job; nothing was run"); return NONE_FREE
+                say(f"{' / '.join(names)} did not take the job; nothing was run"); return NONE_FREE
             time.sleep(min(8, max(0, deadline - time.time()))); continue
         if not shippable or time.time() >= deadline:
             say(f"{why}, and no other machine is free; running here anyway")
@@ -927,8 +962,17 @@ def priority(a):
 def routes_of(top):
     f = pathlib.Path(top, "rack.json")
     if not f.exists(): sys.exit(f"rack: no rack.json in {top}")
-    try: return json.loads(f.read_text())["jobs"]
+    try: jobs = json.loads(f.read_text())["jobs"]
     except (ValueError, KeyError) as e: sys.exit(f"rack: {f} is not readable: {e!r}")
+    for name, r in jobs.items():
+        if r.get("here", False) not in (True, False, "first", "last"): sys.exit(f"rack: {f}: 'here' of '{name}' is true, \"first\" or \"last\"")
+        if r.get("here") is not True and not r.get("on"): sys.exit(f"rack: {f}: '{name}' needs 'on', the machines that may take it")
+    return jobs
+
+
+def places(r):
+    """Where a named job may run, in the order it prefers."""
+    here = r.get("here"); return [HERE] if here is True else [HERE, *r["on"]] if here == "first" else [*r["on"], HERE] if here else r["on"]
 
 
 def public(j): return {k: v for k, v in j.items() if k not in ("argv", "sets", "cwd", "pid", "tree")}
@@ -941,7 +985,7 @@ def out(a, data, text):
 def show_routes(a):
     if a.json: print(json.dumps(routes_of(git("rev-parse", "--show-toplevel")))); return 0
     for name, r in routes_of(git("rev-parse", "--show-toplevel")).items():
-        print(f"{name:<18}{('this machine' if r.get('here') else ' or '.join(r['on'])):<14}{r.get('about', '')}")
+        print(f"{name:<18}{' or '.join(places(r)):<14} {r.get('about', '')}")
     return 0
 
 
@@ -970,17 +1014,25 @@ def submit(a):
         try: d.mkdir(); break
         except FileExistsError: continue
     os.chmod(d, 0o700); run_ = "".join(sets) + r["run"]; me = os.path.abspath(__file__)
-    if r.get("here"): argv = [os.environ.get("SHELL", "/bin/sh"), "-c", run_]
-    else:
-        argv = [sys.executable, me, *(["--disk", str(r["disk"])] if "disk" in r else []), *(["--mem", str(r["mem"])] if "mem" in r else []),
-                "auto", "--on", ",".join(r["on"]), "--wait", str(r.get("wait", 7200)), "--busy", str(r.get("busy", 90)), "--sha", sha, "--only-out"]
-        for o in r.get("out", []): argv += ["--out", o]
-        for x in r.get("deps", []): argv += ["--deps", x]
-        if "deps" in r and not r["deps"]: argv += ["--no-deps"]
-        argv += ["--", run_]
+    argv = [sys.executable, me, *(["--disk", str(r["disk"])] if "disk" in r else []), *(["--mem", str(r["mem"])] if "mem" in r else []),
+            "auto", "--wait", str(r.get("wait", 7200)), "--busy", str(r.get("busy", 90)), "--sha", sha, "--only-out"]
+    if r.get("here"): argv += ["--here", "only" if r["here"] is True else r["here"]]
+    if r.get("here") is not True: argv += ["--on", ",".join(r["on"])]
+    if r.get("alone"): argv += ["--alone"]
+    if not r.get("alone", True): argv += ["--shared"]
+    for x in r.get("send", []): argv += ["--send", os.path.join(top, x)]
+    for o in r.get("out", []): argv += ["--out", o]
+    deps = r.get("deps", [])
+    if "deps" not in r and r.get("here") is not True:  # by default a job gets the packages that are installed here; a fresh checkout has none
+        lacks = [x for x in dict.fromkeys((r.get("dir", "."), ".")) if os.path.exists(os.path.join(top, x, "package-lock.json")) and not os.path.isdir(os.path.join(top, x, "node_modules"))]
+        if lacks[:1] == [r.get("dir")]: deps = [*dep_dirs(top), lacks[0]]
+        elif lacks: say(f'no packages are installed in {", ".join(lacks)}, so the job gets none there. If it needs them, add "deps": {json.dumps(lacks)} to {a.name} in rack.json; if not, "deps": []')
+    for x in deps: argv += ["--deps", x]
+    if "deps" in r and not r["deps"]: argv += ["--no-deps"]
+    argv += ["--", run_]
     cwd = os.path.join(top, r.get("dir", "."))
-    store(d, id=d.name, name=a.name, by=asker(top), who=myself(), what=plain(os.environ.get("RACK_NOTE", "").strip() or r.get("about") or ""), project=project(top), on=[] if r.get("here") else r["on"],
-          state="queued", host="this machine" if r.get("here") else None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None)
+    store(d, id=d.name, name=a.name, by=asker(top), who=myself(), what=plain(os.environ.get("RACK_NOTE", "").strip() or r.get("about") or ""), project=project(top), on=places(r),
+          state="queued", host=None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None)
     p = subprocess.Popen([sys.executable, me, "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True)
     store(d, pid=p.pid); out(a, public(load(d)), d.name)
     for old in sorted(JOBS.glob("*"))[:-200]:
@@ -990,15 +1042,12 @@ def submit(a):
 
 def job_main(a):
     d = JOBS / a.id; j = json.loads((d / "job.json").read_text())
-    mark = pathlib.Path.home() / ".rack/run" / str(os.getpid())
-    if not j["on"]: store(d, state="running", started=time.time()); os.environ["RACK_JOB"] = str(d); leave_mark(os.getpid(), tag(""))
     p = subprocess.Popen(j["argv"], cwd=j["cwd"], env={**os.environ, "RACK_JOB": str(d)})
     try: rc = p.wait(); state = "passed" if rc == 0 else "failed"
     except KeyboardInterrupt:
         p.terminate(); state, rc = "cancelled", 130
         try: p.wait(20)
         except subprocess.TimeoutExpired: p.kill()
-    if mark.exists(): mark.unlink()
     store(d, state=state, rc=rc, ended=time.time()); return rc
 
 
@@ -1086,18 +1135,17 @@ def where(a):
     top = git("rev-parse", "--show-toplevel"); routes = routes_of(top)
     if a.name not in routes: sys.exit(f"rack: no job '{a.name}'. Known: {', '.join(routes)}")
     r = routes[a.name]
-    if r.get("here"): out(a, [{"host": "this machine", "free": True}], "this machine"); return 0
     rows = []; lim = argparse.Namespace(busy=r.get("busy", 90), disk=r.get("disk", a.disk), mem=r.get("mem", a.mem))
-    nodes = {n["host"]: n for n in survey()}; open_ = [j for j in all_jobs() if j["state"] in OPEN]; ok = 1
-    for h in r["on"]:
-        n = nodes.get(h, {"host": h, "error": "not in the host list"}); why = too_busy(n, lim)
+    nodes = {n["host"]: n for n in ([] if r.get("here") is True else survey()) + ([probe_local()] if r.get("here") else [])}; open_ = [j for j in all_jobs() if j["state"] in OPEN]; ok = 1
+    for h in places(r):
+        n = nodes.get(h, {"host": h, "error": "not in the host list"}); why = by_hand(n) if h == HERE and r["here"] is True else too_busy(n, lim)
         q = [j for j in open_ if h in j["on"]]; run_ = [j["name"] for j in q if j["state"] == "running" and j.get("host") == h]
         load_ = "" if "error" in n else "CPU {:.0f}%, memory {:.0f}%".format(*used(n))
-        full = not why and len(run_) >= slots(n, lim)
+        full = not why and len(run_) >= (1 if h == HERE and r.get("alone", True) or r.get("alone") else slots(n, lim))
         if not why and not full: ok = 0
         rows.append({"host": h, "free": not why and not full, "reason": why, "running": run_, "queued": sum(j["state"] == "queued" for j in q)})
         if a.json: continue
-        print(f"{h:<8}{'free' if not why and not full else 'busy' if not why or 'error' not in n else 'offline':<9}{load_:<26}"
+        print(f"{h:<8} {'free' if not why and not full else 'busy' if not why or 'error' not in n else 'offline':<9}{load_:<26}"
               f"running: {', '.join(run_) or '-'}   queued: {sum(j['state'] == 'queued' for j in q)}{'   (' + why + ')' if why else ''}")
     out(a, rows, f"run it with: rack submit {a.name}"); return ok
 
@@ -1285,6 +1333,8 @@ def main():
     u.add_argument("--wait", type=float, default=120, help="seconds to wait when every machine is busy (120)")
     u.add_argument("--remote", action="store_true", help="skip this machine unless nothing else is free")
     u.add_argument("--on", action="append", help="run only on this host (or list: a,b); exit 75 if none takes it")
+    u.add_argument("--here", choices=("first", "last", "only"), help=argparse.SUPPRESS)  # these three: from rack.json
+    u.add_argument("--alone", action="store_true", help=argparse.SUPPRESS); u.add_argument("--shared", action="store_true", help=argparse.SUPPRESS)
     u.add_argument("--sha", help=argparse.SUPPRESS)
     u.add_argument("--deps", action="append", help="folder with package-lock.json to install first (default: those installed here)")
     u.add_argument("--send", action="append", default=[], help="git-ignored file the job needs")

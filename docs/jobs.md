@@ -6,11 +6,12 @@
 |---|---|---|
 | `run` | the shell command. Required | |
 | `on` | names from `~/.config/rack/hosts` that may take the job; it never runs anywhere else | required unless `here` |
-| `here` | `true` runs it on your computer, still as a job with an id and a log | `false` |
+| `here` | may it run on your own computer? `true`: only there. `"first"`: there while CPU and memory are below 70%, otherwise on a machine from `on`. `"last"`: on a machine from `on`, and on your computer only when none of them can take it now | `false` |
+| `alone` | `true`: never at the same time as another such job on the same machine, whoever sent it | `true` on your own computer, `false` elsewhere |
 | `about` | one line for `rack routes` | |
 | `dir` | folder to run in, from the repo root | the root |
 | `params` | names you may set: `rack submit ios-test DEVICE="iPhone 17"` | none |
-| `deps` | folders with a `package-lock.json` to install first. `[]` installs nothing | those with `node_modules` here |
+| `deps` | folders with a `package-lock.json` to install first. `[]` installs nothing | those with `node_modules` here, and `dir` |
 | `send` | git-ignored files the job needs, from the repo root | none |
 | `out` | git-ignored files or folders to bring back, from the repo root | none |
 | `priority` | `low`, `normal` or `high` | `normal` |
@@ -20,6 +21,10 @@
 | `wait` | seconds to wait for a machine before giving up with exit code 75 | 7200 |
 | `max` | minutes after which the job is flagged as slow | 3 times its usual time |
 | `quiet` | minutes without output after which it is flagged as stuck | 15 |
+
+Jobs on your own computer stand in the same line as jobs that others send to it. Two builds there wait for each other without a lock of your own.
+They run in your folder as it is at that moment, not in a copy. Set `"alone": false` for a small job that may run beside a build.
+A big build that other machines can do too: `"on": ["linux"], "here": "last"`. A quick check: `"here": "first"`.
 
 A named job brings back only the `out` paths. Changes it makes to tracked files stay on the other machine.
 `rack auto` brings changed files back.

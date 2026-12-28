@@ -87,3 +87,4 @@ Add a `rack.json` to the root of the project's repo and commit it. The names und
 
 With several machines under `on`, the job goes to the free one with the most computing power. All settings: [jobs.md](jobs.md).
 rack sends only files known to git and new files that are not ignored. It does not send `.env`, keys or `node_modules`, so a job that needs a key has to stay on the computer that has it (`"here": true`).
+Your own computer can also be the first or the last choice: `"here": "last"` with `"on": ["linux"]` keeps big builds away from it unless nobody else is free. Builds that run on your computer wait for each other, so don't add a lock or a queue script of your own.

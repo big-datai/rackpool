@@ -496,6 +496,46 @@ class Rack(unittest.TestCase):
         self.assertIn("Known: s, h", self.job("zzz").stderr); self.assertIn("missing here", self.job("s").stderr); self.assertIn("takes no", self.job("h", "A=1").stderr)
         w = self.rack("wait", self.job("h").stdout.strip(), "--timeout", "200"); self.assertEqual(w.returncode, 0); self.assertIn(str(self.repo.resolve()), w.stdout)
         self.assertIn("this machine", self.rack("routes").stdout)
+    def log_of(self, id_): return self.rack("logs", id_, "--all").stdout
+    def passed(self, *ids):
+        for i in ids: w = self.rack("wait", i, "--timeout", "200"); self.assertEqual(w.returncode, 0, w.stdout)
+    def test_builds_on_this_computer_wait_for_each_other(self):
+        """Also with a build that another computer sent here: farm/a and this computer are one machine."""
+        self.hosts(); (self.farm).mkdir(exist_ok=True); (self.farm / "a").symlink_to(self.d / "home"); (self.d / "hosts").write_text("a\n")
+        out, go = self.d / "order", self.d / "go"; run = lambda k: f"echo {k}+ >> {out}; while [ ! -e {go} ]; do sleep .1; done; sleep .5; echo {k}- >> {out}"
+        self.routes(b1={"here": True, "run": run("b1")}, b2={"here": True, "run": run("b2")}, b3={"on": ["a"], "alone": True, "run": run("b3")}, small={"here": True, "alone": False, "run": f"echo small > {self.d}/small"})
+        one = self.job("b1").stdout.strip(); self.wait_for(out)
+        if os.cpu_count() >= 8: self.passed(self.job("small").stdout.strip()); self.assertFalse(go.exists())   # a second job slot
+        two = self.job("b2").stdout.strip(); line = self.d / "home/.rack/queue"
+        for _ in range(300):
+            if list(line.glob("[!.]*")): break
+            time.sleep(.1)
+        three = self.job("b3").stdout.strip(); time.sleep(5)
+        seen = {j["name"]: j for j in json.loads(self.rack("jobs", "--json").stdout)}; self.assertEqual([seen[k]["state"] for k in ("b1", "b2", "b3")], ["running", "queued", "queued"]); self.assertEqual(seen["b1"]["host"], "this machine")
+        self.assertIn("busy", self.rack("where", "b2").stdout); self.assertEqual(out.read_text().split(), ["b1+"]); go.touch(); self.passed(one, two, three)
+        got = out.read_text().split(); self.assertEqual(got[:4], ["b1+", "b1-", "b2+", "b2-"]); self.assertEqual(got[4:], ["b3+", "b3-"]); self.assertEqual(list(line.glob("[!.]*")), []); self.assertEqual(list((self.d / "home/.rack/run").iterdir()), [])
+    def test_packages_for_the_folder_of_a_job(self):
+        """The folder that a job runs in gets its packages, also when this checkout has none installed."""
+        self.hosts("a"); (self.repo / ".gitignore").write_text("node_modules\n"); (self.repo / "fn").mkdir()
+        for f in ("package-lock.json", "fn/package-lock.json"): (self.repo / f).write_text("{}")
+        self.exe(self.d / "bin/npm", f"#!/bin/sh\npwd >> {self.d}/installs; mkdir -p node_modules\n"); self.exe(self.d / "bin/node", "#!/bin/sh\necho v1\n")
+        (self.farm / "a/.profile").write_text(f"PATH={self.d}/bin:$PATH\n")
+        self.routes(t={"on": ["a"], "dir": "fn", "run": "ls -d node_modules"}, top={"on": ["a"], "run": "true"}, no={"on": ["a"], "deps": [], "run": "true"})
+        self.passed(self.job("t").stdout.strip()); self.assertEqual([os.path.basename(x) for x in (self.d / "installs").read_text().split()], ["fn"])
+        self.assertIn('"deps": ["."]', self.job("top").stderr); self.assertNotIn("no packages", self.job("no").stderr)
+    def test_cancel_a_build_here(self):
+        self.hosts("a"); pid = self.d / "pid"; self.routes(b1={"here": True, "run": f"echo $$ > {pid}; sleep 300; true"}, b2={"here": True, "run": "true"})
+        one = self.job("b1").stdout.strip(); self.wait_for(pid); two = self.job("b2").stdout.strip(); time.sleep(3)
+        self.rack("cancel", two); self.assertEqual(json.loads(self.rack("wait", two, "--json").stdout)["state"], "cancelled"); self.assertEqual(list((self.d / "home/.rack/queue").glob("[!.]*")), [])
+        self.rack("cancel", one); self.gone(pid); self.passed(self.job("b2", "--again").stdout.strip())
+    def test_other_computers_first_or_last(self):
+        self.hosts("a"); say = {"on": ["a"], "run": "echo at $HOME"}; self.routes(big={**say, "here": "last"}, small={**say, "here": "first"}, gone={**say, "on": ["b"], "here": "last"}, lost={**say, "on": ["b"]})
+        r = self.rack("routes").stdout; self.assertRegex(r, r"big +a or this machine"); self.assertRegex(r, r"small +this machine or a")
+        big, gone = self.job("big").stdout.strip(), self.job("gone").stdout.strip(); self.passed(big, gone)
+        self.assertIn("farm/a", self.log_of(big)); self.assertIn(f"at {self.d}/home", self.log_of(gone))   # b is off: it doesn't wait for it
+        small = self.job("small").stdout.strip(); self.passed(small); self.assertIn("at ", self.log_of(small))
+        (self.repo / "rack.json").write_text(json.dumps({"jobs": {"x": {"run": "true", "here": "maybe", "on": ["a"]}}})); self.assertIn("'here' of 'x'", self.job("x").stderr)
+        (self.repo / "rack.json").write_text(json.dumps({"jobs": {"x": {"run": "true", "here": "last"}}})); self.assertIn("needs 'on'", self.job("x").stderr)
     def hook(self, cmd):
         r = subprocess.run([sys.executable, RACK, "hook"], input=json.dumps({"tool_input": {"command": cmd, "description": "d"}}), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0); return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout else None
