@@ -25,6 +25,7 @@
 Jobs on your own computer stand in the same line as jobs that others send to it. Two builds there wait for each other without a lock of your own.
 They run in your folder as it is at that moment, not in a copy. Set `"alone": false` for a small job that may run beside a build.
 A big build that other machines can do too: `"on": ["linux"], "here": "last"`. A quick check: `"here": "first"`.
+Machines in `~/.config/rack/first` go before all of this: a job that has one of them in `on` waits up to 10 minutes for them, also with `"here": "first"`, before your computer or another machine from `on` gets it. With a dispatcher, its file decides.
 
 A named job brings back only the `out` paths. After a job that passed, all files there come back, also those the build tool found up to date and didn't write again. Changes it makes to tracked files stay on the other machine.
 `rack auto` brings changed files back.

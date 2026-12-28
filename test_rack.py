@@ -220,6 +220,26 @@ class Rack(unittest.TestCase):
         self.assertEqual([shown[k]["on"] for k in ("where", "both", "kept")], [["new"], ["new"], ["b"]])  # a name in use is never replaced
         (self.d / "renamed").unlink(); self.assertEqual(json.loads(self.rack("routes", "--json").stdout)["where"]["on"], ["old"])
 
+    def first(self, *names): (self.d / "first").write_text("# before all others\n" + "\n".join(names) + "\n")
+    def test_first_machines_get_commands_before_this_computer(self):
+        self.hosts("a", "b"); self.first("b"); go = lambda c, *o: self.rack("auto", "--near", "101", "--busy", "101", "--no-deps", *o, "--", c)
+        for _ in range(2): self.assertIn("running on b", go("true").stderr)
+        self.assertNotIn("running on", go("echo xcodebuild").stderr)   # needs a Mac, and here is room
+        n = self.d / "ran"; r = go(f"echo $HOME >> {n}; echo half > f; exit 127"); self.assertEqual(r.returncode, 127); self.assertIn("missing on b", r.stderr)
+        self.assertEqual(n.read_text().split(), [str(self.farm / "b"), str(self.d / "home")])
+        self.assertEqual(list((self.farm / "b/.rack/out").glob("*.tar")), [])
+        shutil.rmtree(self.farm / "b"); self.assertNotIn("running on", go("true").stderr)   # it is off: nobody waits
+    def test_first_machines_are_waited_for_then_others_get_the_command(self):
+        self.hosts("a", "b"); self.first("b"); s = time.time()
+        r = self.rack("auto", "--near", "101", "--busy", "-1", "--wait", "3", "--no-deps", "--", "echo ok"); self.assertEqual(r.stdout, "ok\n", r.stderr)
+        self.assertRegex(r.stderr, r"waiting up to \d+ min for b, then any machine: CPU"); self.assertGreater(time.time() - s, 3)
+    def test_first_machines_get_named_jobs(self):
+        self.hosts("a", "b"); self.first("b")
+        self.routes(near={"on": ["b"], "here": "first", "deps": [], "run": "true"}, pick={"on": ["a", "b"], "deps": [], "run": "true"}, other={"on": ["a"], "deps": [], "run": "true"})
+        for job, host in (("near", "b"), ("pick", "b"), ("other", "a")):
+            i = self.rack("submit", job).stdout.strip(); p = self.rack("wait", i); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(json.loads(self.rack("jobs", "--json").stdout)[-1]["host"], host)
+        shutil.rmtree(self.farm / "b"); i = self.rack("submit", "pick", "--again").stdout.strip(); self.assertIn("running on a", self.rack("wait", i).stdout)
     def test_jobs_wait_in_order_for_a_machine(self):
         self.hosts("a"); out, go = self.d / "order", self.d / "go"   # mem: so much per job that any machine has one slot
         self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3")})
@@ -608,6 +628,9 @@ class Rack(unittest.TestCase):
     def test_dispatcher_sends_the_job_away_from_a_busy_sender(self):
         self.dispatcher({"on": ["a"], "here": "first", "run": "pwd"}, "a"); self.assertIn("running on a", self.quiet(load=(85, 20))[1])
         n = json.loads(next((self.farm / "hub/.rack/homes").iterdir()).read_text()); self.assertEqual(round(100 - n["idle"]), 85)
+    def test_dispatcher_prefers_first_machines_to_a_sender_with_room(self):
+        self.dispatcher({"on": ["a"], "here": "first", "run": "pwd"}, "a"); self.first("a"); self.assertIn("running on a", self.quiet()[1])
+        shutil.rmtree(self.farm / "a"); self.assertNotIn("running on a", self.quiet_again()[1])
     def test_dispatcher_last_choice_is_the_sender(self):
         self.dispatcher({"on": ["a"], "here": "last", "run": "echo $PWD"}, "a"); self.assertIn("running on a", self.quiet()[1])
         shutil.rmtree(self.farm / "a"); self.assertNotIn("running on a", self.quiet_again()[1])

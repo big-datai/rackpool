@@ -79,7 +79,7 @@ board
 
 # macOS: iostat's first line is the average since the start of the computer, so take 3 and keep the last 2. (top needs over 10 s on a Mac with 1000 processes.)
 PROBE = FOREIGN + BOARD + r'''
-PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH LC_ALL=C; echo "node=$(uname -n)"
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH LC_ALL=C; echo "node=$(uname -n)"; echo "os=$(uname)"
 if [ "$(uname)" = Darwin ]; then
   echo "model=$(sysctl -n machdep.cpu.brand_string)"; echo "cores=$(sysctl -n hw.ncpu)"; echo "phys=$(sysctl -n hw.physicalcpu)"
   total=$(($(sysctl -n hw.memsize) / 1048576))
@@ -312,7 +312,7 @@ def parse(text):
             app = re.search(r"([^/]+)\.app/", f[5])  # helpers count as their app
             try: procs.append({"pid": int(f[1]), "age": seconds(f[2]), "cpu": float(f[3]), "mb": int(f[4]) // 1024, "app": app.group(1) if app else os.path.basename(f[5])})
             except ValueError: continue
-    return {"jobs": board(text), "node": kv.get("node", "").split(".")[0], "model": re.sub(r"\((R|TM)\)| CPU| @.*", "", kv.get("model", "")).strip(), "phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "github": github, "disks": disks, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
+    return {"jobs": board(text), "node": kv.get("node", "").split(".")[0], "os": kv.get("os", ""), "model": re.sub(r"\((R|TM)\)| CPU| @.*", "", kv.get("model", "")).strip(), "phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "github": github, "disks": disks, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
             "mem_free": int(kv["mem_free"]), "ac": kv["ac"] == "1",
             "idle": float(kv["idle"]), "disk_free": int(kv["disk_free"])}
 
@@ -385,6 +385,12 @@ def new_name(n):
     f = HOSTS.with_name("renamed")
     if n in hosts_of() or not f.exists(): return n
     return dict(p for l in f.read_text().splitlines() if len(p := l.split("#")[0].split()) == 2).get(n, n)
+
+
+def wanted_first():
+    """Machines that get every job they may take, before this computer and all others: names in ~/.config/rack/first."""
+    f = HOSTS.with_name("first")
+    return {new_name(x) for l in f.read_text().splitlines() if (x := l.split("#")[0].strip())} if f.exists() else set()
 
 
 def survey(only=None):
@@ -564,6 +570,9 @@ def dep_dirs(top):
     return [d for d in dirs if os.path.isdir(os.path.join(top, d, "node_modules"))]
 
 
+FORGET = 'rm -f "$HOME/.rack/out/$1.tar"; git -C "$HOME/.rack/repos/$2" update-ref -d "refs/rack/out/$1"'
+
+
 def fetch_back(host, repo, sha, id_, top, tree=True):
     env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
     ref, ok = f"refs/rack/out/{id_}", True
@@ -579,9 +588,7 @@ def fetch_back(host, repo, sha, id_, top, tree=True):
             say(f"files changed here meanwhile; nothing overwritten, results saved in {d}/{id_}.patch")
         elif patch: say("changed files copied back")
         subprocess.run(["git", "-C", top, "update-ref", "-d", ref])
-    get = ('o=$HOME/.rack/out/$1.tar; [ ! -f "$o" ] || cat "$o"; rm -f "$o"; '
-           'git -C "$HOME/.rack/repos/$2" update-ref -d "refs/rack/out/$1"')
-    p = subprocess.Popen([*SSH, host, remote(get, id_, repo)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    p = subprocess.Popen([*SSH, host, remote('o=$HOME/.rack/out/$1.tar; [ ! -f "$o" ] || cat "$o"; ' + FORGET, id_, repo)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     head = p.stdout.read(512)
     if head:
         t = subprocess.Popen(["tar", "-xf", "-", "-C", top], stdin=subprocess.PIPE)
@@ -592,7 +599,9 @@ def fetch_back(host, repo, sha, id_, top, tree=True):
     return ok
 
 
-setup_failed = {}
+setup_failed, no_program = {}, {}
+MAC_ONLY = re.compile(r"(?<![\w.-])(?:xcodebuild|xcrun|xcodegen|simctl|swift|swiftc|swiftlint|pod|osascript|codesign|plutil|hdiutil|lipo)\b(?![./-])")
+PATIENCE = 600  # seconds a job waits for the machines in ~/.config/rack/first when others may take it too
 
 
 def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
@@ -619,6 +628,8 @@ def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
     if rc == SETUP_FAILED: setup_failed[n["host"]] = 1
     if rc in (BUSY, SETUP_FAILED) or not ws[0]: return None
     if rc == 255: say(f"lost {n['host']} mid-job; not rerun automatically"); return rc
+    if rc == 127 and not a.on:
+        no_program[n["host"]] = 1; subprocess.run([*SSH, n["host"], remote(FORGET, id_, repo)], stdin=subprocess.DEVNULL, capture_output=True); return None
     ok = fetch_back(n["host"], repo, sha, id_, top, tree=not a.only_out)
     if rc: say(f"failed on {n['host']} (exit {rc}). If it looks machine-specific (.env, local services), retry with RACK=off")
     return rc if ok else (rc or 74)
@@ -644,8 +655,12 @@ def auto(a):
 
 
 def auto_loop(a, cmd, top, shippable, t, lined, leave):
-    broken = {}; passed = 0; sha, deadline, skip, told = None, time.time() + a.wait, set(), False
+    broken = {}; passed = 0; sha, deadline, skip, told, begun = None, time.time() + a.wait, set(), False, False
+    mac = not a.on and MAC_ONLY.search(cmd); hold = time.time() + min(a.wait, PATIENCE)
+    first = set() if mac or not shippable or a.here in ("only", "try") else wanted_first() & set(a.on or hosts_of())
+    if a.on and first == set(a.on) and not a.here and not a.home: first = set()   # nobody else may take it anyway
     while True:
+        ahead = [n for n in survey(first - skip) if "error" not in n and not n["off"]] if first - skip and (not begun or time.time() <= hold) else []; begun = True
         me = {"host": HERE, "error": "pinned"} if a.on and not a.here else probe_local()
         why = too_busy(me, a, local=True); start = time.time()
         if os.environ.get("RACK_JOB"): t["prio"] = (load(pathlib.Path(os.environ["RACK_JOB"])) or t).get("prio") or t["prio"]  # `rack priority` may have changed it
@@ -671,7 +686,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
                 try: return record("here", start, run_local(cmd), cmd)
                 finally:
                     if alone: alone.close()
-        if a.here in ("first", "only", "try") and (rc := at_home(a.near)) is not None: return rc
+        if not ahead and a.here in ("first", "only", "try") and (rc := at_home(a.near)) is not None: return rc
         if a.here == "try": return NONE_FREE
         def offer(most):
             """The sender's computer has room by its own report: it gets the job, unless it doesn't fetch it soon."""
@@ -681,10 +696,10 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             end = time.time() + 25   # when it takes the job, it stops us
             while time.time() < end and (load(pathlib.Path(os.environ["RACK_JOB"])) or {}).get("offer"): time.sleep(.5)
             job_state(offer=False); passed = time.time() + 60
-        if a.home == "first": offer(a.near)
-        roomy = not a.on and not a.here and "error" in me or (not a.here and not why and max(used(me)) <= a.near)
+        if a.home == "first" and not ahead: offer(a.near)
+        roomy = not ahead and (not a.on and not a.here and "error" in me or (not a.here and not why and max(used(me)) <= a.near))
         if roomy and (rc := here()) is not None: return rc
-        nodes = [n for n in survey(a.on) if n["host"] not in skip] if shippable and a.here != "only" else []
+        nodes = ahead or [n for n in survey(a.on) if n["host"] not in skip and (not mac or n.get("os") in ("Darwin", None))] if shippable and a.here != "only" else []
         ready = [n for n in nodes if not too_busy(n, a)]
         if a.on and older_waiting(a.on): ready = []
         seen = {}
@@ -703,9 +718,15 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             say(f"running on {n['host']}")
             rc = run_remote(n, a, repo, sha, cmd, top, sub, deps, t, leave)
             if rc is not None: return record(n["host"], start, rc, cmd)
+            if no_program.pop(n["host"], 0): skip.add(n["host"]); say(f"a program that this command needs is missing on {n['host']}; trying elsewhere"); continue
             failed = setup_failed.pop(n["host"], 0); broken[n["host"]] = broken.get(n["host"], 0) + failed
             say(f"{n['host']} could not take the job" if failed else f"{n['host']} is full right now"); job_state(state="queued", host=None, started=None)
+            if ahead and broken[n["host"]] >= 2: skip.add(n["host"]); continue
             if a.on and broken[n["host"]] >= 2: say("setting up the job failed twice; giving up (see above)"); return 1
+        if ahead:
+            if all(n["host"] in skip for n in ahead): continue
+            if not told: say(f"waiting up to {max(0, hold - time.time()) / 60:.0f} min for {' or '.join(n['host'] for n in ahead)}, then any machine: {too_busy(ahead[0], a) or 'busy with earlier jobs'}"); told = True
+            time.sleep(min(8, max(.1, hold - time.time()))); continue
         if a.here in ("first", "last") and (rc := at_home(a.busy)) is not None: return rc
         if a.home: offer(a.busy)
         if not why and not a.on and not a.here and (rc := here()) is not None: return rc  # over 70% but nobody else can: still OK here

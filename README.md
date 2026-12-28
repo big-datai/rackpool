@@ -73,6 +73,11 @@ another machine and copies changed files back. If you edited the same lines in t
 overwritten and the result is saved as a patch. `RACK=off rack auto -- <command>` forces a local run, and an empty
 `.rack-local` file in the repo root keeps that repo local.
 
+Do you want to keep your laptop free? Write the names of the machines that should get everything first into `~/.config/rack/first`,
+one per line. Every job that one of them may take then waits for them (up to 10 minutes, `rack auto` up to `--wait`), and only after
+that goes to your computer or another machine. A machine that is off holds up nobody. `rack auto` keeps commands with a Mac program in
+them, such as `xcodebuild`, on Macs, and tries elsewhere when a program is missing there (exit code 127).
+
 If the repo has a `package-lock.json` and an installed `node_modules`, rack runs `npm ci` on the other machine once and
 again only when the lockfile changes. Other languages use what is installed on that machine.
 
