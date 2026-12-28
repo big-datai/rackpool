@@ -110,6 +110,10 @@ All settings are in [docs/jobs.md](docs/jobs.md).
 
 *Example data.*
 
+**Open screen** on a machine (or `rack screen <machine>`) opens its desktop here: macOS Screen Sharing, NoMachine or Remote Desktop,
+whichever answers there. To choose it yourself, write `machine link` into `~/.config/rack/screens`, one per line: an `rdp://`, `vnc://`, `nx://` or
+`nxs://` link, or the full path of an `.rdp` or `.nxs` file that you saved in that program. Put no passwords in it.
+
 To start it at login on a Mac:
 
 ```sh

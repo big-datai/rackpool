@@ -489,6 +489,12 @@ class Rack(unittest.TestCase):
             c = http.client.HTTPConnection("127.0.0.1", 18791); c.request("POST", "/api/screen", "a", {"Origin": origin}); return c.getresponse().status
         self.assertEqual(post("http://evil.example"), 403); self.assertEqual(seen.read_text().count("\n"), 1)
         self.assertEqual(post("http://localhost:18791"), 200); self.assertEqual(seen.read_text().count("\n"), 2)
+        f = self.d / "screens"; f.write_text("# a rdp://old\na  rdp://full%20address=s:10.0.0.9:3389&username=s:joe\nb ~/My desks/b.nxs\nevil nx://x\n")   # said by hand: goes before what we find
+        self.assertEqual(post("http://localhost:18791"), 200); self.assertEqual(seen.read_text().splitlines()[2:], ["rdp://full%20address=s:10.0.0.9:3389&username=s:joe"])
+        self.assertEqual(self.rack("screen", "b").returncode, 0); self.assertEqual(seen.read_text().splitlines()[3:], [f"{self.env['HOME']}/My desks/b.nxs"]); self.assertEqual(self.rack("screen", "evil").returncode, 1)
+        for bad in ("file:///x.rdp", "/Applications/Evil.app", "-a Terminal", "https://x.example", "b.nxs", ""): f.write_text(f"a {bad}\n"); r = self.rack("screen", "a"); self.assertEqual(r.returncode, 1, bad); self.assertIn("screens: 'a' needs", r.stderr)
+        self.assertEqual(seen.read_text().count("\n"), 4)
+        f.unlink(); self.exe(self.d / "bin/open", "#!/bin/sh\necho 'no program for this' >&2; exit 1\n"); r = self.rack("screen", "a"); self.assertEqual(r.returncode, 1); self.assertIn("no program for this", r.stderr)
     def test_a_job_says_who_what_and_where(self):
         self.hosts("a"); m = self.lib(); go = self.d / "go"; (self.d / "name").write_text("Anna, laptop\n")
         self.routes(s={"on": ["a"], "about": "all tests", "run": f"printf '\\033[31mstep 2\\033[0m\\n\\n'; while [ ! -e {go} ]; do sleep .1; done"}, t={"on": ["a"], "run": "true"})

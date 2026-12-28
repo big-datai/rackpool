@@ -1477,9 +1477,18 @@ def where(a):
     out(a, rows, f"run it with: rack submit {a.name}"); return ok
 
 
+SCREENS = re.compile(r"(rdp|vnc|nx|nxs)://\S+|(~|/).*\.(rdp|nxs)", re.I)  # only what a remote desktop program opens, never any other file or program
+
+
 def screen_url(host):
-    """(how, argv) to show the machine's desktop, or None when it shares no screen."""
+    """(how, argv) to show the machine's desktop, or None when it shares no screen. A line `machine link-or-file` in ~/.config/rack/screens goes first."""
     import socket
+    f = HOSTS.with_name("screens")
+    for l in f.read_text().splitlines() if f.exists() else []:
+        name, _, to = l.strip().partition(" "); to = to.strip()
+        if name.startswith("#") or new_name(name) != host: continue
+        if not SCREENS.fullmatch(to): sys.exit(f"rack: {f}: '{name}' needs an rdp://, vnc://, nx:// or nxs:// link, or the full path of an .rdp or .nxs file")
+        return "its desktop", ["open", to if "://" in to else os.path.expanduser(to)]
     c = dict(l.split(" ", 1) for l in subprocess.run(["ssh", "-G", host], capture_output=True, text=True).stdout.splitlines() if " " in l)
     addr, user = c.get("hostname", host), c.get("user", "")
     def up(port):
@@ -1496,8 +1505,9 @@ def screen(a):
     hit = screen_url(a.name)
     if not hit: sys.exit(f"rack: {a.name} is not sharing its screen (or is off)")
     if not shutil.which(hit[1][0]): sys.exit(f"rack: {a.name} shares its screen with {hit[0]}, but this machine has no '{hit[1][0]}' command to show it: {hit[1][-1]}")
-    print(f"{a.name}: opening {hit[0]}" + (", pick it in the list" if hit[0] == "NoMachine" else ""), flush=True)
-    return subprocess.run(hit[1]).returncode
+    p = subprocess.run(hit[1], capture_output=True, text=True)
+    if p.returncode: sys.exit(f"rack: could not open the screen of {a.name}: {p.stderr.strip() or p.returncode}")
+    print(f"{a.name}: opening {hit[0]}" + (", pick it in the list" if hit[0] == "NoMachine" else "")); return 0
 
 
 UI = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Build pool</title><style>
