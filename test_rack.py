@@ -433,6 +433,14 @@ class Rack(unittest.TestCase):
         self.assertRegex(second("why").stdout, r"job   j1, 0 min, by first agent @\S+ \(shop: check the login fix\)"); self.assertRegex(second("why").stdout, r"Queue: .*j3")
         go.touch(); self.assertEqual([self.rack("wait", first, "--timeout", "200").returncode, second("wait", two, "--timeout", "200").returncode, self.rack("wait", three, "--timeout", "200").returncode, second("wait", four, "--timeout", "200").returncode], [0] * 4)
         self.assertEqual(out.read_text().split(), ["j1", "j4", "j2", "j3"]); self.assertEqual(list(line.iterdir()), []); self.assertEqual(list((self.farm / "a/.rack/run").iterdir()), [])
+    def test_own_auto_job_is_listed(self):
+        self.hosts("a"); go = self.d / "go"; seen = lambda: [(j["name"], j["state"], j["host"], j["what"]) for j in json.loads(self.rack("jobs", "--everywhere", "--open", "--json").stdout)]
+        p = subprocess.Popen([sys.executable, RACK, "--min-idle", "0", "--mem", "0.1", "--disk", "0", "auto", "--on", "a", "--busy", "101", "--note", "a build", "--no-deps", "--", f"while [ ! -e {go} ]; do sleep .1; done"], cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run = self.farm / "a/.rack/run"
+        for _ in range(300):
+            if run.exists() and list(run.iterdir()): break
+            time.sleep(.1)
+        time.sleep(.3); got = seen(); go.touch(); self.assertEqual(p.wait(60), 0); self.assertEqual([x[1:] for x in got], [("running", "a", "a build")]); self.assertEqual(seen(), [])
     def test_no_machine_idles_while_jobs_wait_for_another(self):
         """Two senders, two machines with one slot each, five jobs that may run on either."""
         self.hosts("a", "b"); out, go = self.d / "order", self.d / "go"; other = {**self.env, "HOME": str(self.d / "home2")}; (self.d / "home2").mkdir(); names = [f"j{i}" for i in range(5)]

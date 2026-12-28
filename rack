@@ -1464,11 +1464,11 @@ def once(js):
 
 
 def others(nodes, have):
-    """What other computers and agents wait for or run on the pool, read from the machines themselves."""
-    known = {(j.get("origin") or j["id"], j["name"]) for j in have}; me = socket.gethostname().split(".")[0]; now = time.time(); out = {}
+    """What waits or runs on the pool and has no record here, read from the machines themselves."""
+    known = {(j.get("origin") or j["id"], j["name"]) for j in have}; now = time.time(); out = {}
     for n in nodes:
         for j in n.get("jobs", []):
-            if (j["id"], j["name"]) in known or j["from"] == me: continue
+            if (j["id"], j["name"]) in known: continue   # own `rack auto` jobs have no record here, so they come from the machines too
             x = out.setdefault((j["key"], j["state"]), {**j, "who": j.get("who") or j["from"], "host": None, "on": [], "submitted": now - j["age"], "started": None, "ended": None})
             x["on"].append(n["host"])
             if j["state"] == "running": x["host"], x["started"] = n["host"], now - j["age"]
