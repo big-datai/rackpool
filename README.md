@@ -154,7 +154,10 @@ servers and anything on localhost alone. `rack uninstall` removes both. Other ag
 - Slots limit the number of jobs, not the memory a job really uses.
 - An `xcodebuild` that rack did not start makes that Mac count as busy.
 - After a restart, a Mac with FileVault needs someone to log in before it can take jobs.
-- The other machines keep a copy of your code in `~/.rack`. Delete that folder to get the space back.
+- The other machines keep a copy of your code and the last builds in `~/.rack`, so that the next job is fast. rack cleans that folder
+  itself. While `rack ui` runs and a machine has less than 20 GB of free disk, what nobody used for 14 days goes, and then builds nobody used for
+  a day. When a job lacks space, everything that no job uses right now can go, the oldest first, until there is enough. It deletes nothing outside
+  `~/.rack`. By hand: `rack clean [machine] [--free 40]`.
 
 Read [SECURITY.md](SECURITY.md) before you add a machine. The short version: only add machines you own and trust.
 

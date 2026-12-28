@@ -30,6 +30,8 @@ Machines in `~/.config/rack/first` go before all of this: a job that has one of 
 A named job brings back only the `out` paths. After a job that passed, all files there come back, also those the build tool found up to date and didn't write again. Changes it makes to tracked files stay on the other machine.
 `rack auto` brings changed files back.
 
+A script may keep a cache, such as Xcode's derived data, in `~/.rack/dd/<name>`. It stays between jobs, and rack deletes it only when the disk is too full for the next job.
+
 Job slots per machine: the smaller of memory divided by `mem` and threads divided by 4, and at least 1.
 
 ## Exit codes

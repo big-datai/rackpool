@@ -240,6 +240,28 @@ class Rack(unittest.TestCase):
             i = self.rack("submit", job).stdout.strip(); p = self.rack("wait", i); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(json.loads(self.rack("jobs", "--json").stdout)[-1]["host"], host)
         shutil.rmtree(self.farm / "b"); i = self.rack("submit", "pick", "--again").stdout.strip(); self.assertIn("running on a", self.rack("wait", i).stdout)
+    def small_disk(self, mb):
+        """A worker whose disk has room for so many MB in its ~/.rack."""
+        self.exe(self.d / "bin/df", f'#!/bin/sh\necho x; echo "d 0 0 $((({mb} - $(du -sm "$HOME/.rack" | cut -f1)) * 1024)) 0 /"\n')
+    def test_clean_takes_only_what_is_old_or_must_go(self):
+        self.hosts("a"); (self.repo / ".gitignore").write_text("build\nnode_modules\n"); go = lambda c: self.rack("auto", "--on", "a", "--busy", "101", "--no-deps", "--", c)
+        self.assertEqual(go("mkdir build node_modules; head -c 60000000 /dev/zero > build/x; head -c 30000000 /dev/zero > node_modules/y; echo mine > notes").returncode, 0)
+        r = self.farm / "a/.rack"; ws = next((r / "ws").iterdir()); cache = r / "dd/app"; cache.mkdir(parents=True); (cache / "z").write_bytes(bytes(40_000_000)); (self.farm / "a/other").write_text("not rack's")
+        clean = lambda gb: self.rack("clean", "a", "--free", str(gb)).stdout; self.small_disk(30 * 1024); clean(20); self.assertTrue((ws / "build/x").exists())   # there is room
+        self.small_disk(20 * 1024 + 100); clean(20); self.assertFalse((ws / "build").exists()); self.assertTrue((ws / "node_modules/y").exists()); self.assertTrue(cache.exists())
+        import fcntl
+        with open(r / "slots/0", "a") as f:   # a job runs in it
+            fcntl.flock(f, fcntl.LOCK_EX); clean(40); self.assertTrue((ws / "node_modules/y").exists()); self.assertTrue(cache.exists())
+        self.assertRegex(clean(40), r"^a: freed 0\.\d GB"); self.assertFalse(ws.exists(), "checkout"); self.assertFalse(cache.exists(), "cache"); self.assertTrue((self.farm / "a/other").exists())
+        self.assertEqual(go("cat f").stdout, "one")   # works again, with a new checkout
+        ws = next((r / "ws").iterdir()); old = time.time() - 15 * 86400; os.utime(ws, (old, old)); self.small_disk(30 * 1024); clean(20); self.assertFalse(ws.exists())
+        self.assertEqual(self.rack("clean", "gone").returncode, 1)
+    def test_job_makes_room_on_a_full_machine(self):
+        self.hosts("a"); r = self.farm / "a/.rack"; (r / "dd/app").mkdir(parents=True); (r / "ws").mkdir(); (r / "dd/app/z").write_bytes(bytes(40_000_000))
+        src = pathlib.Path(RACK).read_text(); marks = 'df -Pk "$HOME" | awk \'NR==2 {print "disk_free='; self.assertIn(marks, src); self.small_disk(1100)
+        self.exe(self.d / "rack-df", src.replace(marks, marks.replace("df", str(self.d / "bin/df"), 1)))
+        p = subprocess.run([sys.executable, self.d / "rack-df", "--mem", "0.1", "--disk", "1.05", "auto", "--on", "a", "--busy", "101", "--wait", "20", "--no-deps", "--", "echo ok"], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=240)
+        self.assertEqual((p.returncode, p.stdout), (0, "ok\n"), p.stderr); self.assertFalse((r / "dd/app").exists())
     def test_jobs_wait_in_order_for_a_machine(self):
         self.hosts("a"); out, go = self.d / "order", self.d / "go"   # mem: so much per job that any machine has one slot
         self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3")})

@@ -198,7 +198,7 @@ trap cleanup EXIT; trap 'exit 143' TERM INT HUP
 rm -f "$root/queue/$key"
 [ -e "$ws/.git" ] || { git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
 cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq || exit 214
-ws=$(pwd -P); cd "$ws"; echo "RACKWS=$ws" >&2   # real path, so jobs print it even when the home folder is a link
+touch "$ws"; ws=$(pwd -P); cd "$ws"; echo "RACKWS=$ws" >&2   # real path, so jobs print it even when the home folder is a link
 exec 3<&0
 INNER='
 mark=$1 sub=$2 cmd=$3; shift 3
@@ -229,6 +229,39 @@ cat "$root/out/$id.names" |
 [ ! -s "$root/out/$id.list" ] || tar -cf "$root/out/$id.tar" -T "$root/out/$id.list"
 rm -f "$root/out/$id.list" "$root/out/$id.names"
 exit "$rc"
+"""
+
+# Frees disk space on a worker. It touches only what rack made in ~/.rack, and only while no job uses it: a job holds the lock of its slot.
+# Everything there can be made again: checkouts, build output, packages, and caches that jobs keep in ~/.rack/dd/<name>.
+CLEAN = FOREIGN + r"""
+need=$1 roomy=$2 root=$HOME/.rack; cd "$root/ws" 2>/dev/null || exit 0; mkdir -p "$root/slots" "$root/out" "$root/dd"
+free() { df -Pk "$HOME" | awk 'NR==2 {print int($4/1024)}'; }
+lock() { perl -e 'use Fcntl ":flock"; open(F,">&=$ARGV[0]") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)' "$1"; }
+exec 7>>"$root/slots/clean"; lock 7 && [ -z "$(foreign; github)" ] || exit 0
+before=$(free)
+each() {   # what to do, until this many MB are free, only folders unused for this many minutes; the longest unused first
+  ls -tr | while read -r w; do
+    [ "$(free)" -lt "$2" ] || break
+    [ "$3" = 0 ] || [ -n "$(find "$w" -maxdepth 0 -mmin "+$3")" ] || continue
+    exec 6>>"$root/slots/${w##*-}"; lock 6 && "$1" "$w"
+  done 6>&-
+}
+drop() { rm -rf "$root/ws/$1"; git -C "$root/repos/${1%-*}" worktree prune; }
+built() { [ ! -e "$1/.git" ] || git -C "$1" clean -ffdXq -e '!node_modules'; }
+each drop 999999999 20160
+find "$root/out" -type f -mtime +3 -exec rm -f {} +
+for r in "$root"/repos/*.git; do
+  old=$(git -C "$r" for-each-ref --format='%(committerdate:unix) %(refname)' refs/rack | awk -v t="$(($(date +%s) - 1209600))" '$1 < t && $2 != "refs/rack/keep" {print "delete " $2}')
+  [ -z "$old" ] || { echo "$old" | git -C "$r" update-ref --stdin; git -C "$r" gc -q --prune=2.weeks.ago; }
+done
+each built "$roomy" 1440
+each built "$need" 0
+each drop "$need" 0
+cd "$root/dd" && ls -tr | while read -r d; do
+  [ "$(free)" -lt "$need" ] || break   # needs every slot: nobody knows which job uses it
+  perl -e 'use Fcntl ":flock"; $^F = 255; for (glob "\"$ARGV[0]/slots/\"[0-9]*") {my $f; open($f, ">>", $_) && flock($f, LOCK_EX|LOCK_NB) or exit 1; push @k, $f} shift; exec @ARGV' "$root" rm -rf "$root/dd/$d"
+done
+echo "freed $(($(free) - before))"
 """
 
 
@@ -402,6 +435,26 @@ def survey(only=None):
     if only: hosts = [h for h in hosts if h in only]  # a slow machine that can't get the job anyway holds up nobody
     with cf.ThreadPoolExecutor(len(hosts) or 1) as ex:
         return [{**n, "off": known[n["host"]]} for n in ex.map(probe, hosts)]
+
+
+ROOMY = 20  # GB that should stay free on a worker; below it, builds that nobody used for a day go
+
+
+def make_room(host, need):
+    """Old checkouts and builds of rack go from this machine. MB freed, or None when it didn't answer."""
+    try: p = subprocess.run([*SSH, host, remote(CLEAN, int(need * 1024), int(max(need, ROOMY) * 1024))], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired: return None
+    mb = re.search(r"(?m)^freed (-?\d+)$", p.stdout)
+    if mb and int(mb[1]) > 50: say(f"{host}: freed {int(mb[1]) * GB:.1f} GB of old builds")
+    return max(0, int(mb[1])) if mb else 0 if p.returncode == 0 else None
+
+
+def clean(a):
+    bad = 0
+    for h in a.host or list(hosts_of()):
+        mb = make_room(h, a.free); n = probe(h); bad |= mb is None
+        print(f"{h}: " + ("no answer" if mb is None or "error" in n else f"freed {mb * GB:.1f} GB, {n['disk_free'] * GB:.0f} GB free of {n['disk_total'] * GB:.0f}"))
+    return int(bad)
 
 
 def git(*args):
@@ -655,7 +708,7 @@ def auto(a):
 
 
 def auto_loop(a, cmd, top, shippable, t, lined, leave):
-    broken = {}; passed = 0; sha, deadline, skip, told, begun = None, time.time() + a.wait, set(), False, False
+    broken = {}; passed = 0; sha, deadline, skip, told, begun, cleaned = None, time.time() + a.wait, set(), False, False, set()
     mac = not a.on and MAC_ONLY.search(cmd); hold = time.time() + min(a.wait, PATIENCE)
     first = set() if mac or not shippable or a.here in ("only", "try") else wanted_first() & set(a.on or hosts_of())
     if a.on and first == set(a.on) and not a.here and not a.home: first = set()   # nobody else may take it anyway
@@ -700,6 +753,10 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
         roomy = not ahead and (not a.on and not a.here and "error" in me or (not a.here and not why and max(used(me)) <= a.near))
         if roomy and (rc := here()) is not None: return rc
         nodes = ahead or [n for n in survey(a.on) if n["host"] not in skip and (not mac or n.get("os") in ("Darwin", None))] if shippable and a.here != "only" else []
+        for i, n in enumerate(nodes):
+            if "error" not in n and not n["off"] and n["disk_free"] < a.disk * 1024 and n["host"] not in cleaned:
+                cleaned.add(n["host"])
+                if make_room(n["host"], a.disk): nodes[i] = {**probe(n["host"]), "off": False}
         ready = [n for n in nodes if not too_busy(n, a)]
         if a.on and older_waiting(a.on): ready = []
         seen = {}
@@ -1500,7 +1557,8 @@ def ui(a):
         while True:
             try:
                 for d in JOBS.glob("*"): revive(d)
-                cached("m", 10, pool)
+                for x in cached("m", 10, pool)["machines"]:
+                    if x["host"] in hosts_of() and x.get("disk", ROOMY) < ROOMY: make_room(x["host"], a.disk)
             except Exception as e: say(repr(e))  # one bad round must not end the monitoring
             time.sleep(300)
     def tell_hub():
@@ -1632,6 +1690,7 @@ def main():
     q = s.add_parser("where"); q.set_defaults(f=where); q.add_argument("name"); q.add_argument("--json", action="store_true")
     q = s.add_parser("why", help="what loads each machine, and what looks stuck"); q.set_defaults(f=why); q.add_argument("--json", action="store_true"); q.add_argument("--near", type=float, default=70)
     q = s.add_parser("priority"); q.set_defaults(f=priority); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("level", choices=list(PRIO))
+    q = s.add_parser("clean", help="delete rack's own old checkouts and builds on the other machines until enough is free"); q.set_defaults(f=clean); q.add_argument("host", nargs="*"); q.add_argument("--free", type=float, default=ROOMY, help=f"GB that should be free ({ROOMY})")
     q = s.add_parser("screen"); q.set_defaults(f=screen); q.add_argument("name")
     q = s.add_parser("ui"); q.set_defaults(f=ui); q.add_argument("--port", type=int, default=8790)
     q = s.add_parser("jobs"); q.set_defaults(f=jobs); q.add_argument("--json", action="store_true"); q.add_argument("--everywhere", action="store_true", help="also jobs other machines submitted, and GitHub Actions"); q.add_argument("--open", action="store_true", help="only queued and running")
