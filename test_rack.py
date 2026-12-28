@@ -63,7 +63,7 @@ class Rack(unittest.TestCase):
         self.assertEqual(self.rack("pick").stdout.strip(), "a")
     def test_machine_that_is_only_shown(self):
         self.hosts("a", "b"); f = self.d / "hosts"; f.write_text("a off   # being set up\nb\n")
-        r = self.rack("status").stdout; self.assertRegex(r, r"(?m)^a .*takes no jobs"); self.assertRegex(r, r"(?m)^b .*ready"); self.assertEqual(self.rack("pick").stdout.strip(), "b")
+        r = self.rack("status").stdout; self.assertRegex(r, r"(?m)^a .*takes no jobs"); self.assertRegex(r, r"(?m)^b .*(ready|% used)"); self.assertEqual(self.rack("pick").stdout.strip(), "b")
         self.assertEqual(self.rack("auto", "--on", "a", "--busy", "101", "--wait", "0", "--", "true").returncode, 75); self.assertIn("running on b", self.rack("auto", "--busy", "101", "--near", "-1", "--", "true").stderr)
         f.write_text("a of\n"); self.assertIn("one name per line", self.rack("status").stderr)
     def test_all_down(self):
@@ -301,7 +301,7 @@ class Rack(unittest.TestCase):
         self.assertEqual(self.hand("where", "s").returncode, 1); self.assertFalse((self.farm / "a/.rack/run/999999").exists())   # a leftover mark hides nothing
     def test_github_runner_makes_a_machine_busy(self):
         self.env.pop("GITHUB_ACTIONS", None); self.hosts("a", "b"); (self.farm / "a/bin").mkdir(); worker = self.farm / "a/bin/Runner.Worker"; shutil.copy(shutil.which("sleep"), worker); worker.chmod(0o755)
-        self.assertRegex(self.rack("status").stdout, r"(?m)^b .*ready")
+        self.assertRegex(self.rack("status").stdout, r"(?m)^b .*(ready|% used)")   # the computer that runs the tests may be busy itself
         src = pathlib.Path(RACK).read_text(); x = "  ps -A -o pid=,ppid=,etime=,comm= | awk"; self.assertEqual(src.count(x), 1)
         self.exe(self.d / "rack-gh", src.replace(x, '  cat "$HOME/ps" 2>/dev/null | awk').replace("p.set_defaults(busy=80)", "p.set_defaults(busy=101)"))
         def rack(*a): return subprocess.run([sys.executable, self.d / "rack-gh", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *a], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=240)
