@@ -30,11 +30,11 @@ If a machine goes off, only its own line is gone; jobs that may run elsewhere wa
 - **One line per machine.** Everybody's named jobs wait there together: higher priority first, then who has waited longest.
 - **No idle machine while jobs wait.** A job is not tied to one machine: it waits at every machine its `on` list allows and starts on the first that is free. When several are free, it takes the one with the most free computing power.
 - **No double booking.** A job holds a slot on the machine itself, whoever sent it.
-- **One view.** `rack jobs --everywhere`, `rack why` and the live page show everybody's jobs, with the computer they came from.
+- **One view.** `rack jobs --everywhere`, `rack why` and the live page show everybody's jobs: who asked and from which computer, what the job is for, and which machine runs it or which ones it waits for.
 - **Work outside rack** counts as load. rack sees it, but can't stop it from starting. So every agent should send its heavy work through rack.
 
 All senders need this version or a newer one. An older rack respects the slots but doesn't stand in the line.
-The name of a job and who asked for it are visible to everyone who can log in to the machine as the same user. Logs stay on the computer that sent the job.
+The name of a job, its `--note` and who asked for it are visible to everyone who can log in to the machine as the same user, so put no secrets there. Logs stay on the computer that sent the job.
 
 ## Set up a computer that sends jobs
 
@@ -42,6 +42,12 @@ The name of a job and who asked for it are visible to everyone who can log in to
 git clone https://github.com/big-datai/rackpool.git ~/rackpool
 mkdir -p ~/.local/bin && install -m755 ~/rackpool/rack ~/.local/bin/rack
 ~/.local/bin/rack status
+```
+
+Give this computer a name that everybody understands, a person and a computer. The others see it next to each of its jobs; without it they see the computer's network name:
+
+```sh
+mkdir -p ~/.config/rack && echo "Anna, MacBook Pro" > ~/.config/rack/name
 ```
 
 If `rack status` lists the other machines, you are done. If it lists only `this machine`, this computer can't log in to the others yet.
@@ -58,9 +64,10 @@ Put this into the `CLAUDE.md` or `AGENTS.md` of each project, or into `~/.claude
 ## Heavy work goes through rack
 Tests, builds, video work and anything else that takes more than a minute of processor time goes through `~/.local/bin/rack`. Other agents use the same machines.
 - First: `rack status` (machines), `rack jobs --everywhere` (what everybody runs), `rack where <job>` (free or not).
-- Jobs of this project are in `rack.json`: `rack routes` lists them. Start one with `rack submit <job> --by "<who you are>"`. It prints an id at once.
+- Jobs of this project are in `rack.json`: `rack routes` lists them. Start one with `rack submit <job> --by "<your chat or task>" --note "<what it is for>"`. It prints an id at once.
+- Always give `--by` and `--note`, in plain words that the owner understands: `--by "Login fix" --note "tests before the 2.4 release"`. Never put a password or key there.
 - `rack wait <id>`: 0 passed, 99 still running (call it again), 75 no machine took it, anything else failed. `rack logs <id>` shows the output.
-- Anything without a name: `rack auto -- '<command>'`. It runs here if there is room, otherwise on another machine, and brings changed files back.
+- Anything without a name: `rack auto --by "<your chat or task>" --note "<what it is for>" -- '<command>'`. It runs here if there is room, otherwise on another machine, and brings changed files back.
 - Outside a git repo `rack auto` runs the command here, but the others then see it.
 - Slow or stuck: `rack why`. Cancel only your own jobs. Don't stop programs or jobs that somebody else started.
 - Priority: leave it out (normal). `high` only when a person is waiting for this result right now, or a release that somebody asked for is blocked by it; never to get ahead of another agent. `low` for anything that can wait until the machines are quiet.

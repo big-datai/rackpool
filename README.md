@@ -83,7 +83,7 @@ Put a `rack.json` in the root of your repo. There is a fuller one in [examples/r
 
 ```sh
 rack where web-test          # is a machine free, how long is the queue
-rack submit web-test         # prints a job id at once
+rack submit web-test --by "Login fix" --note "before the release"   # prints a job id at once
 rack wait <id>               # the job's exit code, or 99 if it is still going after --timeout seconds (150)
 rack logs <id>
 rack jobs --open

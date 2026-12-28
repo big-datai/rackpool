@@ -345,20 +345,21 @@ class Rack(unittest.TestCase):
         self.assertEqual(self.disks("Linux", home, home + f"tmpfs {8 * gb} 0 {8 * gb} 0% /dev/shm\n/dev/loop3 {2 * gb} 1 0 100% /snap/core\n/dev/sda1 {500000} 1 9 1% /boot/efi\n/dev/sdb1 {900 * gb} 1 {300 * gb} 9% /mnt/big disk\n/dev/sdb1 {900 * gb} 1 {300 * gb} 9% /srv\n"), ["disk 307200 921600 /mnt/big disk"])
     def test_two_computers_share_one_line(self):
         """A second computer with its own rack and its own jobs, sending to the same worker."""
-        self.hosts("a"); out, go = self.d / "order", self.d / "go"; other = {**self.env, "HOME": str(self.d / "home2"), "RACK_BY": "second agent"}; (self.d / "home2").mkdir()
+        self.hosts("a"); out, go = self.d / "order", self.d / "go"; other = {**self.env, "HOME": str(self.d / "home2"), "RACK_BY": "second agent", "RACK_HOSTS": str(self.d / "conf2/hosts")}; (self.d / "home2").mkdir()
+        (self.d / "conf2").mkdir(); (self.d / "conf2/hosts").write_text("a\n"); (self.d / "conf2/name").write_text("\nBea, second Mac\n"); self.sh("git remote add origin git@example.com:o/shop.git")
         self.routes(**{k: {"on": ["a"], "mem": 1e6, "run": f"echo {k} >> {out}; while [ ! -e {go} ]; do sleep .1; done"} for k in ("j1", "j2", "j3", "j4")})
         self.exe(self.d / "rack2", pathlib.Path(RACK).read_text().replace('socket.gethostname()', '"second.local"'))
         def second(*x): return subprocess.run([sys.executable, self.d / "rack2", "--min-idle", "0", "--mem", "0.1", "--disk", "0", *x], cwd=self.repo, env=other, capture_output=True, text=True, timeout=240)
-        first = self.job("j1", "--by", "first agent").stdout.strip(); self.wait_for(out); line = self.farm / "a/.rack/queue"
+        first = self.job("j1", "--by", "first agent", "--note", "check the login fix").stdout.strip(); self.wait_for(out); line = self.farm / "a/.rack/queue"
         def lined(n):
             for _ in range(600):
                 if line.exists() and len(list(line.glob("[!.]*"))) >= n: return
                 time.sleep(.1)
             self.fail("nobody stands in line")
         two = second("submit", "j2").stdout.strip(); lined(1); time.sleep(1.1); three = self.job("j3").stdout.strip(); lined(2); time.sleep(1.1); four = second("submit", "j4", "--priority", "high").stdout.strip(); lined(3)
-        seen = {j["name"]: j for j in json.loads(self.rack("jobs", "--everywhere", "--json").stdout)}; self.assertEqual((seen["j2"]["state"], seen["j2"]["by"]), ("queued", "second agent @second")); self.assertEqual(len(seen), 4)
-        seen = {j["name"]: j for j in json.loads(second("jobs", "--everywhere", "--json").stdout)}; self.assertEqual((seen["j1"]["state"], seen["j1"]["host"]), ("running", "a")); self.assertIn("first agent @", seen["j1"]["by"])
-        self.assertRegex(second("why").stdout, r"job   j1, 0 min, by first agent @"); self.assertRegex(second("why").stdout, r"Queue: .*j3")
+        seen = {j["name"]: j for j in json.loads(self.rack("jobs", "--everywhere", "--json").stdout)}; self.assertEqual((seen["j2"]["state"], seen["j2"]["by"], seen["j2"]["who"]), ("queued", "second agent", "Bea, second Mac")); self.assertEqual(len(seen), 4)
+        seen = {j["name"]: j for j in json.loads(second("jobs", "--everywhere", "--json").stdout)}; self.assertEqual((seen["j1"]["state"], seen["j1"]["host"]), ("running", "a")); self.assertEqual((seen["j1"]["by"], seen["j1"]["what"], seen["j1"]["project"]), ("first agent", "check the login fix", "shop"))
+        self.assertRegex(second("why").stdout, r"job   j1, 0 min, by first agent @\S+ \(shop: check the login fix\)"); self.assertRegex(second("why").stdout, r"Queue: .*j3")
         go.touch(); self.assertEqual([self.rack("wait", first, "--timeout", "200").returncode, second("wait", two, "--timeout", "200").returncode, self.rack("wait", three, "--timeout", "200").returncode, second("wait", four, "--timeout", "200").returncode], [0] * 4)
         self.assertEqual(out.read_text().split(), ["j1", "j4", "j2", "j3"]); self.assertEqual(list(line.iterdir()), []); self.assertEqual(list((self.farm / "a/.rack/run").iterdir()), [])
     def test_no_machine_idles_while_jobs_wait_for_another(self):
@@ -406,7 +407,7 @@ class Rack(unittest.TestCase):
         self.assertEqual(look(), []); self.assertFalse((self.d / "asked").exists())      # nobody asked for GitHub
         (self.d / "github").write_text("# repos\no/r\nno/access\nbad line; rm\n")
         got = {j["id"]: j for j in look()}; self.assertEqual({k: (v["state"], v["host"]) for k, v in got.items()}, {"gh-1": ("running", "a"), "gh-2": ("queued", None), "gh-3": ("failed", "GitHub's own")})
-        self.assertEqual((got["gh-1"]["name"], got["gh-1"]["by"], got["gh-1"]["url"]), ("tests: web", "joe @GitHub", url)); self.assertNotIn("runs/2/", (self.d / "asked").read_text())
+        self.assertEqual((got["gh-1"]["name"], got["gh-1"]["by"], got["gh-1"]["who"], got["gh-1"]["url"]), ("tests: web", "joe", "GitHub", url)); self.assertNotIn("runs/2/", (self.d / "asked").read_text())
         self.assertRegex(self.rack("why").stdout, r"job   tests: web, GitHub Actions, 3 min, by joe"); self.assertIn("HTTP 404", self.rack("jobs", "--everywhere").stderr); self.assertEqual(self.rack("jobs").stdout.strip(), "no jobs")
         self.exe(self.d / "bin/gh", "#!/bin/sh\necho '<html>'\n"); self.assertEqual(look(), [])      # a broken answer hides only GitHub's jobs
     def test_running_jobs_leave_a_mark(self):
@@ -438,13 +439,28 @@ class Rack(unittest.TestCase):
             c = http.client.HTTPConnection("127.0.0.1", 18791); c.request("POST", "/api/screen", "a", {"Origin": origin}); return c.getresponse().status
         self.assertEqual(post("http://evil.example"), 403); self.assertEqual(seen.read_text().count("\n"), 1)
         self.assertEqual(post("http://localhost:18791"), 200); self.assertEqual(seen.read_text().count("\n"), 2)
+    def test_a_job_says_who_what_and_where(self):
+        self.hosts("a"); m = self.lib(); go = self.d / "go"; (self.d / "name").write_text("Anna, laptop\n")
+        self.routes(s={"on": ["a"], "about": "all tests", "run": f"printf '\\033[31mstep 2\\033[0m\\n\\n'; while [ ! -e {go} ]; do sleep .1; done"}, t={"on": ["a"], "run": "true"})
+        r = self.job("s", "--by", "chat 7"); self.assertNotIn("nobody can see", r.stderr); i = r.stdout.strip(); m.JOBS = self.d / "home/.rack/jobs"
+        for _ in range(300):
+            if "step 2" in (m.JOBS / i / "log").read_text(): break
+            time.sleep(.1)
+        j = json.loads((m.JOBS / i / "job.json").read_text()); self.assertEqual((j["by"], j["who"], j["what"], j["project"], j["host"]), ("chat 7", "Anna, laptop", "all tests", "repo", "a"))
+        self.assertEqual((m.step(j), m.step({**j, "from": "b"}), m.step({**j, "state": "passed"})), ("step 2", "", ""))
+        self.assertRegex(self.rack("jobs").stdout, r"running +s +a .*chat 7 @Anna, laptop\n +repo: all tests")
+        go.touch(); self.rack("wait", i, "--timeout", "200")
+        r = self.job("t"); self.assertIn("--by", r.stderr); self.rack("wait", r.stdout.strip(), "--timeout", "200"); self.assertIn("not said (folder repo) @Anna, laptop", self.rack("jobs").stdout)
+        r = self.auto("cat $HOME/.rack/run/*", "--by", "chat 8", "--note", "count files"); self.assertIn('"by": "chat 8"', r.stdout); self.assertIn('"what": "count files"', r.stdout); self.assertIn('"who": "Anna, laptop"', r.stdout)
+    def test_text_from_other_computers_cannot_steer_the_terminal(self):
+        self.assertEqual(self.lib().board('job running 5 {"id": "1", "name": "a\\u001b[2Jb", "by": "x\\ny"}')[0]["name"], "a [2Jb")
     def test_ui_shows_jobs_and_logs_locally_only(self):
         import http.client
         self.hosts("a"); self.routes(s={"on": ["a"], "run": "echo '<b>hi</b>'"}); i = self.job("s").stdout.strip(); self.rack("wait", i, "--timeout", "200")
         p = subprocess.Popen([sys.executable, RACK, "ui", "--port", "18790"], env=self.env, stdout=subprocess.PIPE); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
         def get(path, host="localhost:18790"):
             c = http.client.HTTPConnection("127.0.0.1", 18790); c.request("GET", path, headers={"Host": host}); r = c.getresponse(); return r.status, r.read()
-        self.assertEqual(json.loads(get("/api/jobs")[1])[0]["state"], "passed"); self.assertIn("<b>hi</b>", json.loads(get("/api/log?id=" + i)[1])["text"])
+        j = json.loads(get("/api/jobs")[1])[0]; self.assertEqual((j["state"], j["host"], j["by"]), ("passed", "a", "not said (folder repo)")); self.assertTrue(j["who"]); self.assertIn("<b>hi</b>", json.loads(get("/api/log?id=" + i)[1])["text"])
         self.assertEqual([m["host"] for m in json.loads(get("/api/machines")[1])["machines"]], ["this machine", "a"])
         t0 = time.time(); get("/api/machines"); self.assertLess(time.time() - t0, 1)
         self.assertEqual(get("/api/log?id=../../x")[0], 404); self.assertEqual(get("/api/jobs", "evil.example")[0], 403); p.stdout.close()

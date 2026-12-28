@@ -236,12 +236,38 @@ def seconds(t):
     return v + int(days or 0) * 86400
 
 
+def plain(x, most=200): return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", x)[:most] if isinstance(x, str) else x
+
+
+def myself():
+    """This controller as others see it: the first line of ~/.config/rack/name ("Anna, MacBook Pro"), or the computer's name."""
+    f = HOSTS.with_name("name")
+    return next((plain(l.strip(), 60) for l in (f.read_text().splitlines() if f.exists() else []) if l.strip()), socket.gethostname().split(".")[0])
+
+
+def asker(folder):
+    """Which person, chat or agent asked: --by or RACK_BY."""
+    return plain(os.environ.get("RACK_BY", "").strip(), 100) or f"not said (folder {os.path.basename(folder)})"
+
+
+def project(folder):
+    """The repo's name: a worktree's folder is called something else."""
+    url = subprocess.run(["git", "-C", folder, "config", "--get", "remote.origin.url"], capture_output=True, text=True).stdout.strip()
+    return re.sub(r"\.git$", "", re.split(r"[/:]", url.rstrip("/"))[-1]) or os.path.basename(folder)
+
+
+def asked(j): return f"{j['by']} @{j.get('who') or j.get('from') or myself()}"
+
+
+def doing(j): return ": ".join(x for x in (j.get("project"), j.get("what")) if x)
+
+
 def board(text):
     """Jobs waiting or running on a machine, whoever sent them: lines `job <state> <seconds> <json>`."""
     out = []
     for l in text.splitlines():
         if l.startswith("job ") and len(f := l.split(None, 3)) == 4:
-            try: j = json.loads(f[3]); out.append({**{k: j.get(k) for k in ("id", "name", "by", "from", "prio", "key", "ok")}, "state": f[1], "age": int(f[2])})
+            try: j = json.loads(f[3]); out.append({**{k: plain(j.get(k)) for k in ("id", "name", "by", "who", "what", "project", "from", "prio", "key", "ok")}, "state": f[1], "age": int(f[2])})
             except (ValueError, AttributeError): continue
     return out
 
@@ -250,7 +276,8 @@ def tag(cmd):
     """Who and what, shown to everybody who uses the same machines."""
     me = socket.gethostname().split(".")[0]; d = pathlib.Path(os.environ["RACK_JOB"]) if os.environ.get("RACK_JOB") else None
     j = load(d) or {} if d else {}; id_ = j.get("id") or f"{os.getpid()}-{int(time.time())}"
-    return {"id": id_, "key": re.sub(r"[^\w.-]", "_", f"{me}-{id_}"), "name": j.get("name") or masked(cmd)[:60], "by": j.get("by") or os.environ.get("RACK_BY") or os.path.basename(os.getcwd()), "from": me, "prio": j.get("prio") or "normal"}
+    return {"id": id_, "key": re.sub(r"[^\w.-]", "_", f"{me}-{id_}"), "name": j.get("name") or masked(cmd)[:60], "by": j.get("by") or asker(os.getcwd()), "who": j.get("who") or myself(),
+            "what": j.get("what") or plain(os.environ.get("RACK_NOTE", "")), "project": j.get("project") or project(os.getcwd()), "from": me, "prio": j.get("prio") or "normal"}
 
 
 def ticket(host, what, t):
@@ -477,10 +504,11 @@ def leave_mark(pid, t):
 
 
 def run_local(cmd):
+    t = tag(cmd)  # before the start: it takes a moment, and the job is to be on the board at once
     p = subprocess.Popen([os.environ.get("SHELL", "/bin/sh"), "-c", cmd], start_new_session=True,
                          env={**os.environ, "RACK": "off"})
     mark = pathlib.Path.home() / ".rack/run" / str(p.pid)
-    if os.environ.get("RACK") != "off": leave_mark(p.pid, tag(cmd))  # RACK=off = by hand
+    if os.environ.get("RACK") != "off": leave_mark(p.pid, t)  # RACK=off = by hand
     try: rc = p.wait()
     except KeyboardInterrupt:
         os.killpg(p.pid, signal.SIGTERM); return 130
@@ -773,7 +801,7 @@ def suspects(nodes, js, hist, now=None):
     def add(host, kind, what, do, job=None): out.append({"host": host, "kind": kind, "what": what, "do": do, "job": job})
     live = [j for j in js if j["state"] in OPEN and not j.get("from")]
     for j in live:
-        name = f"{j['name']} ({j['id']}, {j.get('prio') or 'normal'} priority, by {j['by']})"; stop = f"rack logs {j['id']}, then rack cancel {j['id']} if it hangs"
+        name = f"{j['name']} ({j['id']}, {j.get('prio') or 'normal'} priority, by {asked(j)})"; stop = f"rack logs {j['id']}, then rack cancel {j['id']} if it hangs"
         if j["state"] == "queued":
             low = [k for k in live if k["state"] == "running" and k.get("host") in j["on"] and turn(k)[0] > turn(j)[0]]
             if low: add(low[0]["host"], "priority", f"{name} waits behind lower-priority {low[0]['name']}", f"rack cancel {low[0]['id']} if this one is more urgent", j["id"])
@@ -873,10 +901,10 @@ def why(a):
         print(f"{n['host']}: {'BUSY' if by_hand(n) or max(cpu, mem) > a.near else 'ok'}, CPU {cpu:.0f}% of {n['phys']} cores ({n['cores']} threads), "
               f"memory {(n['mem_total'] - n['mem_free']) / 1024:.1f} of {n['mem_total'] / 1024:.0f} GB, disk {n['disk_free'] * GB:.0f} GB free of {n['disk_total'] * GB:.0f}{more_disks(n)}")
         for j in gh:
-            if j["state"] == "running" and j["host"] == n["host"]: print(f"  job   {j['name']}, GitHub Actions, {span(time.time() - j['started'])}, by {j['by']} ({j['url']})")
+            if j["state"] == "running" and j["host"] == n["host"]: print(f"  job   {j['name']}, GitHub Actions, {span(time.time() - j['started'])}, by {asked(j)} ({j['url']})")
         for j in others([n], js):
-            if j["state"] == "running": print(f"  job   {j['name']}, {span(j['age'])}, by {j['by']}")
-        for j in sorted(here, key=turn): print(f"  job   {j['name']}, {j.get('prio') or 'normal'} priority, {span(time.time() - j['started'])}, by {j['by']} ({j['id']})")
+            if j["state"] == "running": print(f"  job   {j['name']}, {span(j['age'])}, by {asked(j)}{' (' + doing(j) + ')' if doing(j) else ''}")
+        for j in sorted(here, key=turn): print(f"  job   {j['name']}, {j.get('prio') or 'normal'} priority, {span(time.time() - j['started'])}, by {asked(j)} ({j['id']}){' ' + doing(j) if doing(j) else ''}")
         if by_hand(n): print(f"  hand  {by_hand(n)}")
         for x in apps(n): print(f"  app   {x['app']:<28.28}{x['mb'] / 1024:>5.1f} GB{x['cpu']:>6.0f}% of a core")
         if max(cpu, mem) > a.near: print("  so    " + ("pool jobs are running here" if here else "no pool job from here; the load is from the apps above"))
@@ -920,6 +948,7 @@ def show_routes(a):
 def submit(a):
     top = git("rev-parse", "--show-toplevel"); routes = routes_of(top)
     if a.name not in routes: sys.exit(f"rack: no job '{a.name}'. Known: {', '.join(routes)}")
+    if not os.environ.get("RACK_BY", "").strip(): say('nobody can see who wants this job. Next time add: --by "<your name or chat>" --note "<what it is for>"')
     r, sets = routes[a.name], []
     for kv in a.set:
         k, eq, v = kv.partition("=")
@@ -950,7 +979,7 @@ def submit(a):
         if "deps" in r and not r["deps"]: argv += ["--no-deps"]
         argv += ["--", run_]
     cwd = os.path.join(top, r.get("dir", "."))
-    store(d, id=d.name, name=a.name, by=a.by or os.environ.get("RACK_BY") or os.path.basename(top), on=[] if r.get("here") else r["on"],
+    store(d, id=d.name, name=a.name, by=asker(top), who=myself(), what=plain(os.environ.get("RACK_NOTE", "").strip() or r.get("about") or ""), project=project(top), on=[] if r.get("here") else r["on"],
           state="queued", host="this machine" if r.get("here") else None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None)
     p = subprocess.Popen([sys.executable, me, "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True)
     store(d, pid=p.pid); out(a, public(load(d)), d.name)
@@ -973,6 +1002,14 @@ def job_main(a):
     store(d, state=state, rc=rc, ended=time.time()); return rc
 
 
+def step(j):
+    """The last line that a running job of this controller printed."""
+    f = JOBS / j["id"] / "log"
+    if j["state"] != "running" or j.get("from") or not f.exists(): return ""
+    with open(f, "rb") as h: h.seek(max(0, f.stat().st_size - 4000)); text = h.read().decode(errors="replace")
+    return next((t for l in reversed(text.splitlines()) if (t := plain(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", l), 160).strip())), "")
+
+
 def find_job(id_):
     hits = [d for d in JOBS.glob("*") if d.name == id_] if id_ != "last" else sorted(JOBS.glob("*"))[-1:]
     if not hits: sys.exit(f"rack: no job {id_}")
@@ -981,7 +1018,7 @@ def find_job(id_):
 
 def line(j):
     end = j.get("ended") or time.time(); took = int(end - (j.get("started") or j["submitted"]))
-    return f"{j['id']:<16}{j['state']:<11}{j['name']:<18}{(j.get('host') or 'waiting: ' + '/'.join(j['on'])):<22}{took // 60:>3}m{took % 60:02d}s  {j.get('prio') or 'normal':<7} {j['by']}"
+    return f"{j['id']:<16}{j['state']:<11}{j['name']:<18}{(j.get('host') or 'waiting: ' + '/'.join(j['on'])):<22}{took // 60:>3}m{took % 60:02d}s  {j.get('prio') or 'normal':<7} {asked(j)}"
 
 
 def elsewhere():
@@ -989,7 +1026,7 @@ def elsewhere():
     def ask(h):
         try: p = subprocess.run([*SSH, h, "~/.local/bin/rack jobs --json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired: return []
-        try: return [{**j, "by": f"{j['by']} @{h}", "from": h} for j in json.loads(p.stdout)]
+        try: return [{**j, "who": j.get("who") or h, "from": h} for j in json.loads(p.stdout)]
         except ValueError: return []  # no rack there (a pure worker) or unreachable
     hosts = list(hosts_of())
     if not hosts: return []
@@ -1002,7 +1039,7 @@ def others(nodes, have):
     for n in nodes:
         for j in n.get("jobs", []):
             if (j["id"], j["name"]) in known or j["from"] == me: continue
-            x = out.setdefault((j["key"], j["state"]), {**j, "by": f"{j['by']} @{j['from']}", "host": None, "on": [], "submitted": now - j["age"], "started": None, "ended": None})
+            x = out.setdefault((j["key"], j["state"]), {**j, "who": j.get("who") or j["from"], "host": None, "on": [], "submitted": now - j["age"], "started": None, "ended": None})
             x["on"].append(n["host"])
             if j["state"] == "running": x["host"], x["started"] = n["host"], now - j["age"]
     return list(out.values())
@@ -1034,7 +1071,7 @@ def github_jobs():
         key = run["id"], run["updated_at"]; found = ENDED.get(key)
         if found is None:
             found = [{"id": f"gh-{j['id']}", "name": f"{run['name']}: {j['name']}" if j["name"] != run["name"] else j["name"], "state": GH_STATE.get(j["conclusion"] or j["status"], "failed" if j["conclusion"] else "queued"),
-                      "host": machine(j["runner_name"]) if j.get("runner_name") else None, "on": j.get("labels") or ["GitHub"], "by": f"{(run.get('triggering_actor') or {}).get('login', '?')} @GitHub", "from": "github", "prio": None, "url": j["html_url"],
+                      "host": machine(j["runner_name"]) if j.get("runner_name") else None, "on": j.get("labels") or ["GitHub"], "by": (run.get("triggering_actor") or {}).get("login", "?"), "who": "GitHub", "what": run.get("display_title") or "", "project": repo.split("/")[-1], "from": "github", "prio": None, "url": j["html_url"],
                       "submitted": when(j.get("created_at") or run["created_at"]), "started": when(j["started_at"]) if j["status"] != "queued" else None, "ended": when(j["completed_at"])}
                      for j in (ask(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=50") or {}).get("jobs", []) if j["conclusion"] != "skipped"]
             if run["status"] == "completed" and found: ENDED[key] = found
@@ -1094,20 +1131,22 @@ body{margin:0;padding:20px;font:15px/1.45 system-ui;background:light-dark(#f3f5f
 h1{font-size:20px;margin:0 0 14px}#all{margin:-8px 0 14px}h2{font-size:16px;margin:24px 0 8px}#m{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
 .c{background:var(--p);border:1px solid var(--b);border-radius:8px;padding:12px}.c b{display:block}.r{display:grid;grid-template-columns:64px 1fr 40px;gap:8px;align-items:center;font-size:13px}
 meter{width:100%}small{color:var(--d)}.w{overflow:auto;background:var(--p);border:1px solid var(--b);border-radius:8px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
-td.y{white-space:normal;min-width:220px}td,th{padding:8px 12px;text-align:left;border-top:1px solid var(--b);white-space:nowrap}th{border:0;color:var(--d);font-weight:500}tr[data-i]{cursor:pointer}tr[aria-selected=true]{background:light-dark(#e3efe9,#25342d)}
+td.y{white-space:normal;min-width:170px;overflow-wrap:anywhere}td b{font-weight:500}[data-h] p{margin:6px 0;font-size:13px;overflow-wrap:anywhere}td,th{padding:8px 12px;text-align:left;border-top:1px solid var(--b);white-space:nowrap}th{border:0;color:var(--d);font-weight:500}tr[data-i]{cursor:pointer}tr[aria-selected=true]{background:light-dark(#e3efe9,#25342d)}
 .passed{color:light-dark(#176b3a,#7fd6a2)}.failed,.lost{color:light-dark(#b3261e,#ff9d94)}.running{color:light-dark(#0b57a4,#8fc1ff)}
 #s{display:grid;gap:8px}#s .c{border-left:3px solid light-dark(#b26a00,#e8a33d)}.a{margin-top:8px;font-size:13px}.a td{padding:3px 0 3px 8px;text-align:right}.a td:first-child{padding-left:0;text-align:left;width:100%;white-space:normal;overflow-wrap:anywhere}
 button{font:inherit;font-size:13px;margin-top:8px;padding:6px 12px;border:1px solid var(--b);border-radius:6px;background:none;color:inherit;cursor:pointer}
 pre{margin:0;padding:12px;max-height:440px;overflow:auto;font:12.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style>
-<h1>Build pool</h1><p id=all></p><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job<th>Machine<th>Priority<th>Time<th>Why it failed<th>Asked by<th>ID</thead><tbody id=j></tbody></table></div>
+<h1>Build pool</h1><p id=all></p><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job, and what it does<th>Runs on<th>Asked by<th>Time<th>Priority<th>Why it failed<th>ID</thead><tbody id=j></tbody></table></div>
 <h2 id=t>Log</h2><div class=w><pre id=l>Pick a job to see its log.</pre></div><script>
-const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null;
+const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null,all=[];
+const two=(x,...more)=>{const c=e('td','','y');c.append(e('b',x));for(const m of more)if(m)c.append(e('br'),e('small',m));return c},
+ on=()=>{for(const d of document.querySelectorAll('[data-h]'))d.replaceChildren(...all.filter(j=>j.state==='running'&&j.host===d.dataset.h).map(j=>{const p=e('p');p.append(e('span','Runs '+j.name,'running'),e('br'),e('small','for '+j.who+', '+j.by));return p}))};
 const get=async u=>(await fetch(u)).json(),dur=s=>Math.floor(s/60)+'m '+String(Math.floor(s%60)).padStart(2,'0')+'s';
-async function machines(){try{const d=await get('/api/machines'),a=d.machines;$('all').textContent=d.total;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));
+async function machines(){try{const d=await get('/api/machines'),a=d.machines;$('all').textContent=d.total;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));const w=e('div');w.dataset.h=n.host;c.append(w);
  if(n.error){c.append(e('small','Offline: '+n.error));return c}c.append(e('small',n.phys+' cores ('+n.threads+' threads) · '+n.memTotal.toFixed(0)+' GB memory'));if(n.model)c.append(e('br'),e('small',n.model));if(n.power){const best=Math.max(...a.map(x=>x.power||0)),r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:best,value:n.power});g.ariaLabel='Power';r.title='One core: '+n.core+' points';r.append(e('span','Power'),g,e('span',String(n.power)));c.append(r)}for(const[k,v]of[['CPU',n.cpu],['Memory',n.mem],['Disk',n.diskUsed]]){const r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:100,high:80,low:70,optimum:0,value:v});g.ariaLabel=k;r.append(e('span',k),g,e('span',Math.round(v)+'%'));c.append(r)}
- c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));for(const d of n.disks)c.append(e('br'),e('small',d.at+': '+d.free+' of '+d.total+' GB free'));if(n.off)c.append(e('br'),e('small','Takes no jobs yet'));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}))}finally{setTimeout(machines,12000)}}
-async function jobs(){try{const a=await get('/api/jobs');$('j').replaceChildren(...a.map(j=>{const r=e('tr');if(!j.from){r.dataset.i=j.id;r.tabIndex=0;r.ariaSelected=j.id===sel;r.onclick=()=>{sel=j.id;jobsNow();log()};r.onkeydown=k=>{if(k.key==='Enter')r.onclick()}}
- r.append(e('td',j.state,j.state),e('td',j.name),e('td',j.host||'waiting for '+j.on.join('/')),e('td',j.prio||(j.url?'':'normal'),j.prio==='high'?'running':''),e('td',dur(j.took)),e('td',j.why,'y'),e('td',j.by),e('td',j.url?'':j.id));if(j.url?.startsWith('https://')){const l=e('a','Open on GitHub');l.href=j.url;l.target='_blank';l.rel='noopener';r.lastChild.append(l)}return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
+ c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));for(const d of n.disks)c.append(e('br'),e('small',d.at+': '+d.free+' of '+d.total+' GB free'));if(n.off)c.append(e('br'),e('small','Takes no jobs yet'));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}));on()}finally{setTimeout(machines,12000)}}
+async function jobs(){try{const a=all=await get('/api/jobs');on();$('j').replaceChildren(...a.map(j=>{const r=e('tr');if(!j.from){r.dataset.i=j.id;r.tabIndex=0;r.ariaSelected=j.id===sel;r.onclick=()=>{sel=j.id;jobsNow();log()};r.onkeydown=k=>{if(k.key==='Enter')r.onclick()}}
+ r.append(e('td',j.state,j.state),two(j.name,j.doing,j.step&&'Now: '+j.step),two(j.host||'not started',j.host?'':'waits for '+j.on.join(' or ')),two(j.who,j.by),e('td',dur(j.took)),e('td',j.prio||(j.url?'':'normal'),j.prio==='high'?'running':''),e('td',j.why,'y'),e('td',j.url?'':j.id));if(j.url?.startsWith('https://')){const l=e('a','Open on GitHub');l.href=j.url;l.target='_blank';l.rel='noopener';r.lastChild.append(l)}return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
 const jobsNow=jobs;async function log(){if(!sel)return;try{const d=await get('/api/log?id='+encodeURIComponent(sel)),p=$('l'),end=p.scrollTop+p.clientHeight>p.scrollHeight-30;$('t').textContent='Log: '+d.name+' '+sel;p.textContent=d.text||'(nothing yet)';if(end)p.scrollTop=p.scrollHeight}catch{}}
 machines();jobs();setInterval(jobs,3000);setInterval(log,2000)</script></html>"""
 
@@ -1149,7 +1188,7 @@ def ui(a):
         js = all_jobs()[-60:] + cached("else", 20, elsewhere)
         js += others(cached("m", 10, pool)["nodes"], js) + cached("github", 30, github_jobs)
         keep = ("id", "state", "name", "host", "on", "by", "from", "prio", "url")
-        return [{**{k: j.get(k) for k in keep}, "why": j.get("why") or reason(j) if not j.get("from") else "", "took": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}
+        return [{**{k: j.get(k) for k in keep}, "who": j.get("who") or j.get("from") or myself(), "doing": doing(j), "step": step(j), "why": j.get("why") or reason(j) if not j.get("from") else "", "took": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}
                 for j in sorted(js, key=lambda j: (j["state"] not in OPEN, -j["submitted"]))]
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1182,7 +1221,7 @@ def jobs(a):
     js = all_jobs()
     if a.everywhere: js += elsewhere(); js = sorted(js + others(machines(a), js) + github_jobs(), key=lambda j: j["submitted"])
     show = [j for j in js if j["state"] in OPEN] if a.open else js[-20:]
-    out(a, [{**public(j), "why": reason(j) if not j.get("from") else ""} for j in show], "\n".join(line(j) + (f"\n{'':<16}{x}" if not j.get("from") and (x := reason(j)) else "") for j in show) or "no jobs"); return 0
+    out(a, [{**public(j), "why": reason(j) if not j.get("from") else ""} for j in show], "\n".join("\n".join([line(j), *(f"{'':<16}{x}" for x in (doing(j) if j["state"] in OPEN else "", reason(j) if not j.get("from") else "") if x)]) for j in show) or "no jobs"); return 0
 
 
 def logs(a):
@@ -1235,11 +1274,12 @@ def main():
     p.add_argument("--mem", type=float, default=5, help="GB of memory per job (5)")
     p.add_argument("--disk", type=float, default=10, help="GB of free disk required (10)")
     s = p.add_subparsers(dest="verb", required=True)
+    def asks(q): q.add_argument("--by", help="who is asking: your name or chat (also RACK_BY)"); q.add_argument("--note", help="what the job is for, in plain words (also RACK_NOTE)")
     q = s.add_parser("status"); q.set_defaults(f=status); q.add_argument("--json", action="store_true"); q.set_defaults(near=70)
     s.add_parser("pick").set_defaults(f=pick)
     r = s.add_parser("run"); r.set_defaults(f=run)
-    r.add_argument("--ref", default="HEAD"); r.add_argument("command", nargs=argparse.REMAINDER)
-    u = s.add_parser("auto"); u.set_defaults(f=auto)
+    asks(r); r.add_argument("--ref", default="HEAD"); r.add_argument("command", nargs=argparse.REMAINDER)
+    u = s.add_parser("auto"); u.set_defaults(f=auto); asks(u)
     u.add_argument("--busy", type=float, default=80, help="percent CPU or memory that counts as busy (80)")
     u.add_argument("--near", type=float, default=70, help="CPU or memory percent above which jobs leave this machine (70)")
     u.add_argument("--wait", type=float, default=120, help="seconds to wait when every machine is busy (120)")
@@ -1255,7 +1295,7 @@ def main():
     s.add_parser("log", help="last 20 jobs and where they ran").set_defaults(f=log)
     q = s.add_parser("submit"); q.set_defaults(f=submit); q.add_argument("name"); q.add_argument("set", nargs="*", metavar="NAME=value")
     q.add_argument("--json", action="store_true"); q.add_argument("--again", action="store_true", help="run even if this code already passed")
-    q.add_argument("--priority", choices=list(PRIO)); q.add_argument("--by", help="who is asking, shown in `rack jobs`")
+    q.add_argument("--priority", choices=list(PRIO)); asks(q)
     q = s.add_parser("routes"); q.set_defaults(f=show_routes); q.add_argument("--json", action="store_true")
     q = s.add_parser("where"); q.set_defaults(f=where); q.add_argument("name"); q.add_argument("--json", action="store_true")
     q = s.add_parser("why", help="what loads each machine, and what looks stuck"); q.set_defaults(f=why); q.add_argument("--json", action="store_true"); q.add_argument("--near", type=float, default=70)
@@ -1274,6 +1314,8 @@ def main():
     s.add_parser("uninstall").set_defaults(f=lambda a: install(a, on=False))
     p.set_defaults(busy=80)
     a = p.parse_args()
+    for k in ("by", "note"):
+        if getattr(a, k, None): os.environ[f"RACK_{k.upper()}"] = getattr(a, k)
     if a.mem <= 0: p.error("--mem must be positive")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     sys.exit(a.f(a))
