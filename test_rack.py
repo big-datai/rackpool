@@ -452,6 +452,9 @@ class Rack(unittest.TestCase):
         go.touch(); self.rack("wait", i, "--timeout", "200")
         r = self.job("t"); self.assertIn("--by", r.stderr); self.rack("wait", r.stdout.strip(), "--timeout", "200"); self.assertIn("not said (folder repo) @Anna, laptop", self.rack("jobs").stdout)
         r = self.auto("cat $HOME/.rack/run/*", "--by", "chat 8", "--note", "count files"); self.assertIn('"by": "chat 8"', r.stdout); self.assertIn('"what": "count files"', r.stdout); self.assertIn('"who": "Anna, laptop"', r.stdout)
+    def test_long_names_keep_a_space_between_columns(self):
+        j = {"id": "34971-1798421095", "state": "running", "name": "x" * 60, "host": "a" * 30, "on": [], "by": "b", "who": "w", "submitted": time.time()}
+        self.assertEqual(self.lib().line(j).split()[:4], [j["id"], "running", "x" * 40, j["host"]])
     def test_text_from_other_computers_cannot_steer_the_terminal(self):
         self.assertEqual(self.lib().board('job running 5 {"id": "1", "name": "a\\u001b[2Jb", "by": "x\\ny"}')[0]["name"], "a [2Jb")
     def test_ui_shows_jobs_and_logs_locally_only(self):

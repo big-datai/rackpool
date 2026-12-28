@@ -1018,7 +1018,7 @@ def find_job(id_):
 
 def line(j):
     end = j.get("ended") or time.time(); took = int(end - (j.get("started") or j["submitted"]))
-    return f"{j['id']:<16}{j['state']:<11}{j['name']:<18}{(j.get('host') or 'waiting: ' + '/'.join(j['on'])):<22}{took // 60:>3}m{took % 60:02d}s  {j.get('prio') or 'normal':<7} {asked(j)}"
+    return f"{j['id']:<15} {j['state']:<10} {j['name'][:40]:<17} {(j.get('host') or 'waiting: ' + '/'.join(j['on'])):<21} {took // 60:>3}m{took % 60:02d}s  {j.get('prio') or 'normal':<7} {asked(j)}"
 
 
 def elsewhere():
