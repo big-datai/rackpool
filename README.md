@@ -162,6 +162,8 @@ servers and anything on localhost alone. `rack uninstall` removes both. Other ag
   itself. While `rack ui` runs and a machine has less than 20 GB of free disk, what nobody used for 14 days goes, and then builds nobody used for
   a day. When a job lacks space, everything that no job uses right now can go, the oldest first, until there is enough. It deletes nothing outside
   `~/.rack`. By hand: `rack clean [machine] [--free 40]`.
+- Little room on the system disk of a machine? Run `rack storage /Volumes/Disk/rack` on it, with a new or empty folder: the code, builds and caches of jobs then live in that folder on the
+  other disk. When the disk is not attached, the machine gets no jobs from other computers, and nothing is written to the system disk instead. `rack storage home` undoes it.
 
 Read [SECURITY.md](SECURITY.md) before you add a machine. The short version: only add machines you own and trust.
 

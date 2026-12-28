@@ -256,6 +256,27 @@ class Rack(unittest.TestCase):
         self.assertEqual(go("cat f").stdout, "one")   # works again, with a new checkout
         ws = next((r / "ws").iterdir()); old = time.time() - 15 * 86400; os.utime(ws, (old, old)); self.small_disk(30 * 1024); clean(20); self.assertFalse(ws.exists())
         self.assertEqual(self.rack("clean", "gone").returncode, 1)
+    def test_storage_on_another_disk(self):
+        self.hosts("a", "b"); go = lambda c, on="a", **e: self.rack("auto", "--on", on, "--busy", "101", "--wait", "0", "--no-deps", "--", c, **e); r = self.farm / "a/.rack"; disk = self.d / "disk"; disk.mkdir()
+        there = lambda *a: self.rack("storage", *a, HOME=str(self.farm / "a")); (self.repo / ".gitignore").write_text("build\n")
+        self.assertEqual(go("mkdir build; echo kept > build/x").returncode, 0); self.assertEqual(there().stdout.strip(), str(r))
+        self.assertEqual(there(str(self.d / "nodisk/rack")).returncode, 1); self.assertEqual(there("/Volumes/None/rack").returncode, 1); self.assertEqual(there("rel").returncode, 1); self.assertEqual(there(str(r / "x")).returncode, 1); self.assertFalse((r / "ws").is_symlink())
+        import fcntl
+        with open(r / "slots/0", "a") as f: fcntl.flock(f, fcntl.LOCK_EX); self.assertIn("a job runs here", there(str(disk / "rack")).stderr); self.assertFalse((r / "ws").is_symlink())
+        mine = self.d / "projects/work/thesis"; mine.parent.mkdir(parents=True); mine.write_text("years"); shutil.rmtree(r / "work", ignore_errors=True)   # a folder of the user with a name that rack uses too
+        self.assertIn("has other files", there(str(self.d / "projects")).stderr); self.assertEqual(mine.read_text(), "years"); self.assertFalse((r / "work").is_symlink())
+        (disk / "rack/.ws.new").mkdir(parents=True); (disk / "rack/.ws.new/half").write_text(""); (disk / "rack/.rack-storage").touch()   # an earlier copy broke off
+        for _ in range(2): w = there(str(disk / "rack")); self.assertEqual(w.returncode, 0, w.stderr)   # twice is fine
+        self.assertEqual(there().stdout.strip(), str(disk / "rack")); self.assertEqual({p.name for p in (disk / "rack").iterdir()}, {"repos", "ws", "out", "work", "dd", ".rack-storage"}); self.assertFalse(any(p.name.startswith(".") for p in r.iterdir())); self.assertFalse((r / "slots").is_symlink())
+        w = go("cat build/x; echo new > made; pwd"); self.assertEqual(w.returncode, 0, w.stderr); self.assertIn("kept", w.stdout); self.assertEqual((self.repo / "made").read_text(), "new\n")   # the last build is still there
+        self.assertEqual(self.rack("run", "--", "cat f").stdout, "one")
+        src = pathlib.Path(RACK).read_text(); mark = 'df -Pk "$HOME/.rack/ws/."'; self.assertIn(mark, src); self.exe(self.d / "rack-df", src.replace(mark, "(echo x; echo d 0 0 5242880 0 /)"))   # 5 GB free there
+        w = subprocess.run([sys.executable, self.d / "rack-df", "--min-idle", "0", "--mem", "0.1", "--disk", "9", "auto", "--on", "a", "--busy", "101", "--wait", "0", "--no-deps", "--", "true"], cwd=self.repo, env=self.env, capture_output=True, text=True); self.assertEqual(w.returncode, 75); self.assertIn("free disk < 9", w.stderr)
+        self.assertEqual(self.rack("clean", "a", "--free", "99999").returncode, 0); self.assertEqual(list((disk / "rack/ws").iterdir()), []); self.assertEqual(go("cat f").stdout, "one")
+        disk.rename(self.d / "unplugged"); self.assertRegex(self.rack("status").stdout, r"(?m)^a .*not attached"); self.assertIn("not attached", there().stdout)
+        w = go("true"); self.assertEqual(w.returncode, 75); self.assertIn("not attached", w.stderr); self.assertEqual(go("true", on="a,b").returncode, 0); self.assertFalse(disk.exists()); self.assertEqual(self.rack("clean", "a").returncode, 0)
+        (self.d / "unplugged").rename(disk); self.assertEqual(go("cat f").stdout, "one")
+        w = there("home"); self.assertEqual(w.returncode, 0, w.stderr); self.assertFalse((r / "ws").is_symlink()); self.assertTrue(any((r / "ws").iterdir())); self.assertEqual(go("cat f").stdout, "one"); self.assertEqual([p.name for p in (disk / "rack").iterdir()], [".rack-storage"])
     def test_job_makes_room_on_a_full_machine(self):
         self.hosts("a"); r = self.farm / "a/.rack"; (r / "dd/app").mkdir(parents=True); (r / "ws").mkdir(); (r / "dd/app/z").write_bytes(bytes(40_000_000))
         src = pathlib.Path(RACK).read_text(); marks = 'df -Pk "$HOME" | awk \'NR==2 {print "disk_free='; self.assertIn(marks, src); self.small_disk(1100)

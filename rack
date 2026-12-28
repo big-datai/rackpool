@@ -13,6 +13,7 @@
   rack priority <id> high  low, normal or high; higher goes first in the queue
   rack why                 why is it slow: jobs, top apps, stuck jobs, growing memory, per machine
   rack speed [machine]     measure how strong each machine is (about 10 s each), strongest first
+  rack clean [machine]     delete rack's own old builds there; storage <folder>: keep them on another disk of this computer
   rack log                 last 20 jobs and where they ran
   rack auto -- <command>   run here, or in turn on the others above 70%:
                            sends uncommitted work, brings changed files back
@@ -100,6 +101,10 @@ else
   echo "idle=$(echo "$a $b $c" | awk '{x=100*($4-$2)/($3-$1+.001); y=100*($6-$4)/($5-$3+.001); print (x<y)?x:y}')"
 fi
 df -Pk "$HOME" | awk 'NR==2 {print "disk_free=" int($4/1024); print "disk_total=" int($2/1024)}'
+# rack's folders can be links to another disk (`rack storage`). Then that one must be there and have room.
+if [ -L "$HOME/.rack/ws" ]; then
+  if [ -d "$HOME/.rack/ws/." ]; then df -Pk "$HOME/.rack/ws/." | awk 'NR==2 {print "store_free=" int($4/1024)}'; else echo store_free=-1; fi
+fi
 # Other disks, each once: volumes of one APFS disk share its space, and read-only ones on a Mac are opened disk images.
 df -Pkl 2>/dev/null | awk -v home="$(df -Pk "$HOME" | awk 'NR==2 {print $1}')" -v mac="$(uname)" '
   function disk(d) {if (d ~ /^\/dev\/disk/) sub(/s[0-9s]+$/, "", d); return d}
@@ -141,7 +146,8 @@ exec perl -e '
 # stale lockfiles. fd 3 is ssh's stdin: EOF means the caller is gone -> kill job.
 JOB = FOREIGN + r'''
 repo=$1 sha=$2 slots=$3 cmd=$4 info=$5
-root=$HOME/.rack; mkdir -p "$root/slots" "$root/work" "$root/run"
+root=$HOME/.rack; for d in repos work; do [ ! -L "$root/$d" ] || [ -d "$root/$d/." ] || exit 213; done   # its disk is not attached
+mkdir -p "$root/slots" "$root/work" "$root/run"
 i=0; got=
 while [ "$i" -lt "$slots" ]; do
   exec 9>>"$root/slots/$i"
@@ -174,7 +180,8 @@ exit "$rc"
 # such as node_modules survive between jobs. $0.. set by the login shell for PATH.
 AUTO = FOREIGN + r"""
 repo=$1 sha=$2 slots=$3 cmd=$4 id=$5 sub=$6 deps=$7 outs=$8 only=$9; shift 9; key=$1 info=$2 alone=$3
-root=$HOME/.rack; mkdir -p "$root/slots" "$root/ws" "$root/out" "$root/run"
+root=$HOME/.rack; for d in repos ws out; do [ ! -L "$root/$d" ] || [ -d "$root/$d/." ] || exit 213; done   # its disk is not attached
+mkdir -p "$root/slots" "$root/ws" "$root/out" "$root/run"
 i=0; got=
 while [ "$i" -lt "$slots" ]; do
   exec 9>>"$root/slots/$i"
@@ -196,7 +203,7 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 143' TERM INT HUP
 rm -f "$root/queue/$key"
-[ -e "$ws/.git" ] || { git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
+git --git-dir="$ws/.git" rev-parse -q --verify HEAD >/dev/null 2>&1 || { rm -rf "$ws"; git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
 cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq || exit 214
 touch "$ws"; ws=$(pwd -P); cd "$ws"; echo "RACKWS=$ws" >&2   # real path, so jobs print it even when the home folder is a link
 exec 3<&0
@@ -235,7 +242,7 @@ exit "$rc"
 # Everything there can be made again: checkouts, build output, packages, and caches that jobs keep in ~/.rack/dd/<name>.
 CLEAN = FOREIGN + r"""
 need=$1 roomy=$2 root=$HOME/.rack; cd "$root/ws" 2>/dev/null || exit 0; mkdir -p "$root/slots" "$root/out" "$root/dd"
-free() { df -Pk "$HOME" | awk 'NR==2 {print int($4/1024)}'; }
+free() { df -Pk "$root/ws/." | awk 'NR==2 {print int($4/1024)}'; }
 lock() { perl -e 'use Fcntl ":flock"; open(F,">&=$ARGV[0]") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)' "$1"; }
 exec 7>>"$root/slots/clean"; lock 7 && [ -z "$(foreign; github)" ] || exit 0
 before=$(free)
@@ -249,7 +256,7 @@ each() {   # what to do, until this many MB are free, only folders unused for th
 drop() { rm -rf "$root/ws/$1"; git -C "$root/repos/${1%-*}" worktree prune; }
 built() { [ ! -e "$1/.git" ] || git -C "$1" clean -ffdXq -e '!node_modules'; }
 each drop 999999999 20160
-find "$root/out" -type f -mtime +3 -exec rm -f {} +
+find "$root/out/" -type f -mtime +3 -exec rm -f {} +
 for r in "$root"/repos/*.git; do
   old=$(git -C "$r" for-each-ref --format='%(committerdate:unix) %(refname)' refs/rack | awk -v t="$(($(date +%s) - 1209600))" '$1 < t && $2 != "refs/rack/keep" {print "delete " $2}')
   [ -z "$old" ] || { echo "$old" | git -C "$r" update-ref --stdin; git -C "$r" gc -q --prune=2.weeks.ago; }
@@ -347,7 +354,7 @@ def parse(text):
             except ValueError: continue
     return {"jobs": board(text), "node": kv.get("node", "").split(".")[0], "os": kv.get("os", ""), "model": re.sub(r"\((R|TM)\)| CPU| @.*", "", kv.get("model", "")).strip(), "phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "github": github, "disks": disks, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
             "mem_free": int(kv["mem_free"]), "ac": kv["ac"] == "1",
-            "idle": float(kv["idle"]), "disk_free": int(kv["disk_free"])}
+            "idle": float(kv["idle"]), "disk_free": int(kv["disk_free"]), "room": int(kv.get("store_free") or kv["disk_free"])}
 
 
 def probe(host):
@@ -374,15 +381,19 @@ def by_hand(n):
     return None
 
 
+def no_disk(n):
+    """Reason text when rack's folders there are on a disk that isn't attached. Jobs from others don't go there then: they would fill the system disk."""
+    return "the disk with rack's folders is not attached" if n.get("room", 0) < 0 else None
+
+
 def why_not(n, a):
     if "error" in n: return n["error"]
     if n.get("off"): return OFF
-    if by_hand(n): return by_hand(n)
+    if by_hand(n) or no_disk(n): return by_hand(n) or no_disk(n)
     if not n["ac"]: return "on battery"
     if n["idle"] < a.min_idle: return f"CPU idle < {a.min_idle:g}%"
     if n["mem_free"] < a.mem * 1024: return f"free memory < {a.mem:g} GB"
-    if n["disk_free"] < a.disk * 1024: return f"free disk < {a.disk:g} GB"
-    return None
+    return f"free disk < {a.disk:g} GB" if n["room"] < a.disk * 1024 else None
 
 
 POINT = 4.5  # runs per second worth one point: one i7-3770 core does about 450
@@ -449,11 +460,54 @@ def make_room(host, need):
     return max(0, int(mb[1])) if mb else 0 if p.returncode == 0 else None
 
 
+STORED = ("repos", "ws", "out", "work", "dd")  # the big folders; records, logs, locks and the queue stay in ~/.rack
+
+
+def storage(a):
+    """Where this computer keeps the code, builds and caches of jobs: another folder, such as one on an external disk, or `home` for ~/.rack."""
+    root = pathlib.Path.home() / ".rack"; here = root / "ws"
+    if not a.folder:
+        to = os.path.dirname(os.readlink(here)) if here.is_symlink() else str(root); print(to + ("" if not here.is_symlink() or here.exists() else "   (not attached)")); return 0
+    to = root if a.folder == "home" else pathlib.Path(a.folder).expanduser()
+    if not to.is_absolute() or not to.parent.is_dir() or (to.parts[1:2] == ("Volumes",) and not os.path.ismount(os.path.join("/Volumes", *to.parts[2:3]))): sys.exit(f"rack: {to}: give the full path of a folder on a disk that is attached")
+    if to != root and root.resolve() in (to.resolve(), *to.resolve().parents): sys.exit("rack: that is inside ~/.rack; to go back there: rack storage home")
+    ours = to / ".rack-storage"   # rack deletes old files in its folders, so it never takes over a folder with files of somebody else
+    if to != root and to.is_dir() and any(to.iterdir()) and not ours.exists() and not (here.is_symlink() and os.readlink(here) == str(to / "ws")):
+        sys.exit(f"rack: {to} has other files in it; give a new or empty folder, such as {to / 'rack'}")
+    (root / "slots").mkdir(parents=True, exist_ok=True); held = []
+    for name in {*map(str, range(os.cpu_count() or 1)), "clean", *(f.name for f in (root / "slots").iterdir())}:  # no job may start or run meanwhile
+        held.append(open(root / "slots" / name, "a"))
+        try: fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: sys.exit("rack: a job runs here now; try again when it has ended")
+    to.mkdir(exist_ok=True)
+    if to != root: ours.touch()
+    for d in STORED:
+        old, new, part = root / d, to / d, to / f".{d}.new"
+        shutil.rmtree(part, ignore_errors=True)   # from a copy that broke off
+        if to == root:
+            if not old.is_symlink(): continue
+            new = part
+        elif old.is_symlink() and os.readlink(old) == str(new): new.mkdir(exist_ok=True); continue
+        elif new.is_dir() and any(new.iterdir()):
+            if old.exists() and any(old.iterdir()): sys.exit(f"rack: {new} is not empty; nothing was changed there")
+        elif new.exists(): new.rmdir()
+        if not new.exists():
+            if old.exists(): shutil.copytree(old, part, symlinks=True); part.rename(new)   # a copy first: when it breaks off, nothing is lost
+            else: new.mkdir()
+        gone = old.resolve() if old.exists() else None
+        if old.is_symlink(): old.unlink()
+        elif old.exists(): shutil.rmtree(root / f".{d}.old", ignore_errors=True); gone = old.rename(root / f".{d}.old")
+        if to == root: new.rename(old)
+        else: old.symlink_to(new)
+        if gone: shutil.rmtree(gone)
+    print(f"jobs on this computer now keep their files in {to}"); return 0
+
+
 def clean(a):
     bad = 0
     for h in a.host or list(hosts_of()):
         mb = make_room(h, a.free); n = probe(h); bad |= mb is None
-        print(f"{h}: " + ("no answer" if mb is None or "error" in n else f"freed {mb * GB:.1f} GB, {n['disk_free'] * GB:.0f} GB free of {n['disk_total'] * GB:.0f}"))
+        print(f"{h}: " + ("no answer" if mb is None or "error" in n else f"freed {mb * GB:.1f} GB, {no_disk(n) or format(n['room'] * GB, '.0f') + ' GB free for jobs'}"))
     return int(bad)
 
 
@@ -514,13 +568,13 @@ def used(n):
 def too_busy(n, a, local=False):
     if "error" in n: return n["error"]
     if n.get("off"): return OFF
-    if by_hand(n): return by_hand(n)
+    if by_hand(n) or not local and no_disk(n): return by_hand(n) or no_disk(n)
     cpu, mem = used(n)
     if cpu >= a.busy: return f"CPU {cpu:.0f}% used"
     if mem >= a.busy: return f"memory {mem:.0f}% used"
     if local: return "asked for another machine" if getattr(a, "remote", False) else None
     if not n["ac"]: return "on battery"
-    return f"free disk < {a.disk:g} GB" if n["disk_free"] < a.disk * 1024 else None
+    return f"free disk < {a.disk:g} GB" if n["room"] < a.disk * 1024 else None
 
 
 def probe_local():
@@ -754,7 +808,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
         if roomy and (rc := here()) is not None: return rc
         nodes = ahead or [n for n in survey(a.on) if n["host"] not in skip and (not mac or n.get("os") in ("Darwin", None))] if shippable and a.here != "only" else []
         for i, n in enumerate(nodes):
-            if "error" not in n and not n["off"] and n["disk_free"] < a.disk * 1024 and n["host"] not in cleaned:
+            if "error" not in n and not n["off"] and 0 <= n["room"] < a.disk * 1024 and n["host"] not in cleaned:
                 cleaned.add(n["host"])
                 if make_room(n["host"], a.disk): nodes[i] = {**probe(n["host"]), "off": False}
         ready = [n for n in nodes if not too_busy(n, a)]
@@ -1042,7 +1096,7 @@ def reason(j):
 
 def why(a):
     nodes = machines(a); js = all_jobs(); gh = [] if getattr(a, "json", False) else github_jobs(); odd = suspects(nodes, js, sample(nodes))
-    if getattr(a, "json", False): print(json.dumps({"machines": [{**{k: v for k, v in n.items() if k != "procs"}, "busy": by_hand(n), "apps": apps(n)} for n in nodes], "total": total(nodes), "attention": odd})); return 0
+    if getattr(a, "json", False): print(json.dumps({"machines": [{**{k: v for k, v in n.items() if k != "procs"}, "busy": by_hand(n) or no_disk(n), "apps": apps(n)} for n in nodes], "total": total(nodes), "attention": odd})); return 0
     for n in nodes:
         if "error" in n: print(f"{n['host']}: offline ({n['error']})\n"); continue
         cpu, mem = used(n); here = [j for j in js if j["state"] == "running" and (j.get("host") == n["host"])]
@@ -1559,7 +1613,7 @@ def ui(a):
         for n in nodes:
             if "error" in n: out.append({"host": n["host"], "error": n["error"]}); continue
             cpu, mem = used(n); out.append({"host": n["host"], "cpu": cpu, "mem": mem, "disk": round(n["disk_free"] * GB), "slots": slots(n, a), "diskTotal": round(n["disk_total"] * GB), "diskUsed": 100 - 100 * n["disk_free"] / (n["disk_total"] or n["disk_free"] or 1),
-                                            "phys": n["phys"], "threads": n["cores"], "memFree": n["mem_free"] / 1024, "memTotal": n["mem_total"] / 1024, "busy": by_hand(n), "apps": apps(n), "off": n.get("off"), "disks": [{"at": d["at"], "free": round(d["free"] * GB), "total": round(d["total"] * GB)} for d in n["disks"]],
+                                            "phys": n["phys"], "threads": n["cores"], "memFree": n["mem_free"] / 1024, "memTotal": n["mem_total"] / 1024, "busy": by_hand(n) or no_disk(n), "room": n["room"] * GB, "apps": apps(n), "off": n.get("off"), "disks": [{"at": d["at"], "free": round(d["free"] * GB), "total": round(d["total"] * GB)} for d in n["disks"]],
                                             "model": n["model"], "power": fast.get(n["host"], {}).get("all"), "core": fast.get(n["host"], {}).get("one")})
         out[1:] = sorted(out[1:], key=lambda x: -(x.get("power") or 0))  # the strongest first, after this machine
         return {"nodes": [{"host": n["host"], "jobs": n.get("jobs", [])} for n in nodes], "machines": out, "total": total_line(nodes), "attention": suspects(nodes, all_jobs(), hist)}
@@ -1568,7 +1622,7 @@ def ui(a):
             try:
                 for d in JOBS.glob("*"): revive(d)
                 for x in cached("m", 10, pool)["machines"]:
-                    if x["host"] in hosts_of() and x.get("disk", ROOMY) < ROOMY: make_room(x["host"], a.disk)
+                    if x["host"] in hosts_of() and 0 <= x.get("room", ROOMY) < ROOMY: make_room(x["host"], a.disk)
             except Exception as e: say(repr(e))  # one bad round must not end the monitoring
             time.sleep(300)
     def tell_hub():
@@ -1701,6 +1755,7 @@ def main():
     q = s.add_parser("why", help="what loads each machine, and what looks stuck"); q.set_defaults(f=why); q.add_argument("--json", action="store_true"); q.add_argument("--near", type=float, default=70)
     q = s.add_parser("priority"); q.set_defaults(f=priority); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("level", choices=list(PRIO))
     q = s.add_parser("clean", help="delete rack's own old checkouts and builds on the other machines until enough is free"); q.set_defaults(f=clean); q.add_argument("host", nargs="*"); q.add_argument("--free", type=float, default=ROOMY, help=f"GB that should be free ({ROOMY})")
+    q = s.add_parser("storage", help="keep the code, builds and caches of jobs on this computer in another folder, such as one on an external disk"); q.set_defaults(f=storage); q.add_argument("folder", nargs="?", help="full path, or `home` to go back to ~/.rack")
     q = s.add_parser("screen"); q.set_defaults(f=screen); q.add_argument("name")
     q = s.add_parser("ui"); q.set_defaults(f=ui); q.add_argument("--port", type=int, default=8790)
     q = s.add_parser("jobs"); q.set_defaults(f=jobs); q.add_argument("--json", action="store_true"); q.add_argument("--everywhere", action="store_true", help="also jobs other machines submitted, and GitHub Actions"); q.add_argument("--open", action="store_true", help="only queued and running")
