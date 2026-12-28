@@ -300,7 +300,7 @@ class Rack(unittest.TestCase):
         mark.unlink(); (self.farm / "a/.rack/run/999999").touch(); ps.write_text(" 21 999999 999999 01:00 /x/xcodebuild\n")
         self.assertEqual(self.hand("where", "s").returncode, 1); self.assertFalse((self.farm / "a/.rack/run/999999").exists())   # a leftover mark hides nothing
     def test_github_runner_makes_a_machine_busy(self):
-        self.hosts("a", "b"); (self.farm / "a/bin").mkdir(); worker = self.farm / "a/bin/Runner.Worker"; shutil.copy(shutil.which("sleep"), worker); worker.chmod(0o755)
+        self.env.pop("GITHUB_ACTIONS", None); self.hosts("a", "b"); (self.farm / "a/bin").mkdir(); worker = self.farm / "a/bin/Runner.Worker"; shutil.copy(shutil.which("sleep"), worker); worker.chmod(0o755)
         self.assertRegex(self.rack("status").stdout, r"(?m)^b .*ready")
         src = pathlib.Path(RACK).read_text(); x = "  ps -A -o pid=,ppid=,etime=,comm= | awk"; self.assertEqual(src.count(x), 1)
         self.exe(self.d / "rack-gh", src.replace(x, '  cat "$HOME/ps" 2>/dev/null | awk').replace("p.set_defaults(busy=80)", "p.set_defaults(busy=101)"))
@@ -314,10 +314,12 @@ class Rack(unittest.TestCase):
         ps.write_text(" 5 1 1:00:00 /Users/x/bin/Runner.Listener\n"); self.assertRegex(rack("status").stdout, r"(?m)^a .*ready")   # waiting for work
         self.assertEqual(rack("auto", "--on", "a", "--busy", "101", "--wait", "0", "--", "true").returncode, 0)
     def test_real_runner_process_is_seen_unless_we_run_inside_it(self):
-        self.hosts("a"); worker = self.d / "Runner.Worker"; shutil.copy(os.path.realpath(sys.executable), worker) if sys.platform.startswith("linux") else self.skipTest("copies the python program")
+        self.env.pop("GITHUB_ACTIONS", None); self.hosts("a"); worker = self.d / "Runner.Worker"; shutil.copy(os.path.realpath(sys.executable), worker) if sys.platform.startswith("linux") else self.skipTest("copies the python program")
         env = {**self.env, "PYTHONHOME": sys.base_prefix}
         p = subprocess.Popen([worker, "-c", "print(1, flush=True); import time; time.sleep(600)"], env=env, stdout=subprocess.PIPE); self.addCleanup(p.stdout.close); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
-        self.assertIn(f"process {p.pid})", self.rack("status").stdout); p.kill(); p.wait()
+        self.assertIn(f"process {p.pid})", self.rack("status").stdout)
+        self.assertNotIn("GitHub", self.rack("status", GITHUB_ACTIONS="true").stdout)   # a background job of rack inside a GitHub job
+        p.kill(); p.wait()
         r = subprocess.run([worker, "-c", f"import subprocess; subprocess.run([{sys.executable!r}, {RACK!r}, 'status'], env={self.env!r})"], env=env, cwd=self.repo, capture_output=True, text=True)
         self.assertRegex(r.stdout, "(?m)^a "); self.assertNotIn("GitHub", r.stdout)
     def test_totals_and_other_disks(self):
