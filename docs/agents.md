@@ -2,6 +2,7 @@
 
 Several coding agents, on one computer or on several, can use the same machines without getting in each other's way.
 Each computer that sends jobs has its own copy of rack. There is no server: the line for a machine is kept on that machine.
+A computer that is always on can also hand out everybody's named jobs: see [One computer that hands out all jobs](#one-computer-that-hands-out-all-jobs).
 
 ```mermaid
 flowchart LR
@@ -55,6 +56,33 @@ The owner of the machines decides about that access, an agent should not add it 
 or `./link-pool.sh "<this computer>" "<machine> ..."` on the computer that already has access.
 
 To update later: `git -C ~/rackpool pull`, then the `install` line again.
+
+## One computer that hands out all jobs
+
+Without it, a job depends on the computer that sent it: when that laptop sleeps, its jobs lose their place and are stopped.
+A dispatcher is a computer that never sleeps. `rack submit` gives it the code and the job, and it waits, picks the machine and starts the job. The laptop may go; `rack wait` later shows the result.
+
+```mermaid
+flowchart LR
+  L1[Laptop 1] -->|job, code, own load| D[Dispatcher: one queue, always on]
+  L2[Laptop 2] -->|job, code, own load| D
+  D -->|SSH| W1[linux]
+  D -->|SSH| W2[mini]
+  D -.->|"you have room: run it yourself"| L1
+```
+
+- **Nobody logs in to the laptops.** Each one reports its CPU and memory use, and fetches the answer itself. With `"here": "first"` or `"last"` the dispatcher may answer that the laptop should run its own job. A laptop never runs a job of somebody else.
+- **All commands stay the same.** `submit`, `wait`, `logs`, `cancel` and the live page work on the laptop as before. The page of every computer opens the logs of all jobs it can reach.
+- **`rack auto`** and unnamed commands still choose a machine from the laptop, because their output is needed there at once.
+- **The dispatcher is off?** Then the laptop chooses a machine itself, as without a dispatcher.
+
+Set it up on the computer that is always on, as a user of its own, so that jobs which run on that computer can't read its key:
+
+1. Install rack for that user as `~/.local/bin/rack`, and list the machines in its `~/.config/rack/hosts`. If the computer also takes jobs, add it with `here` after its name: `linux here`. The name must lead, over SSH, to the ordinary user that runs jobs there.
+2. Give that user its own SSH key for the machines. This is the owner's decision: whoever gets into the dispatcher reaches all of them.
+3. On each laptop, put the dispatcher's SSH name into `~/.config/rack/hub`. Delete the file to go back. The live page (`rack ui`) must be running there for the load to be reported between jobs.
+
+All of them need the same version of rack.
 
 ## Tell the agent
 

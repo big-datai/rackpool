@@ -132,6 +132,7 @@ so that rack shows it under the same name. A GitHub job that itself calls rack f
 ## With coding agents
 
 To let several agents share the machines, and for the text to put into their `CLAUDE.md`, see [docs/agents.md](docs/agents.md).
+A computer that is always on can hand out the jobs of all others, so a laptop may sleep while its jobs run: [how](docs/agents.md#one-computer-that-hands-out-all-jobs).
 
 `rack install` changes two files of Claude Code: it adds a hook to `~/.claude/settings.json` that sends test, build and
 lint commands through `rack auto`, and a short note to `~/.claude/CLAUDE.md`. The hook leaves deploys, git, migrations, dev

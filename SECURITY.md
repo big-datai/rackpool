@@ -19,3 +19,9 @@ What rack does to limit this:
 - `./link-pool.sh` is optional. It makes SSH keys without a passphrase on the machines you name.
 
 To report a security problem, write to david@restlord.com instead of opening a public issue.
+
+## A dispatcher
+
+A dispatcher (`~/.config/rack/hub`) can log in to every machine that takes jobs. Run it as a user of its own whose home folder is closed to others,
+and never run jobs as that user: a job that can read its key reaches all machines. It needs no login on the computers that send jobs, and gets none.
+It holds the code of a job, including the files under `send`, until the sender has fetched the result.

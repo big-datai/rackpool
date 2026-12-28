@@ -26,7 +26,7 @@ Jobs on your own computer stand in the same line as jobs that others send to it.
 They run in your folder as it is at that moment, not in a copy. Set `"alone": false` for a small job that may run beside a build.
 A big build that other machines can do too: `"on": ["linux"], "here": "last"`. A quick check: `"here": "first"`.
 
-A named job brings back only the `out` paths. Changes it makes to tracked files stay on the other machine.
+A named job brings back only the `out` paths. After a job that passed, all files there come back, also those the build tool found up to date and didn't write again. Changes it makes to tracked files stay on the other machine.
 `rack auto` brings changed files back.
 
 Job slots per machine: the smaller of memory divided by `mem` and threads divided by 4, and at least 1.

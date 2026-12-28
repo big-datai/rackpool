@@ -14,9 +14,8 @@ MAC = {"uname": "echo Darwin",
        # used = (anonymous - purgeable + wired + compressor) * 4 KB; default 16 GB of 32
        "vm_stat": 'echo "Anonymous pages: ${ANON:-2194304}."; echo "Pages purgeable: 100000."; echo "Pages wired down: 1000000."; echo "Pages occupied by compressor: 1100000."',
        "pmset": '''echo "Now drawing from '${POWER:-AC Power}'"''',
-       "top": '''echo "CPU usage: 9.0% user, 90.0% sys, 1.0% idle"
-echo "CPU usage: 10.0% user, 10.0% sys, 80.0% idle"
-echo "CPU usage: 20.0% user, 10.50% sys, ${IDLE:-69.50}% idle"'''}
+       "iostat": '''echo "      cpu    load average"; echo " us sy id   1m   5m   15m"; echo "  9 90  1  1.11 2.10 3.10"
+echo " 10 10 80  1.11 2.10 3.10"; echo " 20 10 ${IDLE:-70}  1.11 2.10 3.10"'''}
 
 
 class Rack(unittest.TestCase):
@@ -54,7 +53,7 @@ class Rack(unittest.TestCase):
         for want in ("12", "30%", "50%", "ready"): self.assertIn(want, out)
     def test_mac_battery_rejected(self):
         self.assertEqual(self.mac("pick", POWER="Battery Power").returncode, 75)
-    def test_mac_busy_cpu_rejected(self): self.assertEqual(self.mac("pick", IDLE="10.0").returncode, 75)
+    def test_mac_busy_cpu_rejected(self): self.assertEqual(self.mac("pick", IDLE="10").returncode, 75)
     def test_mac_low_memory_rejected(self): self.assertEqual(self.mac("pick", ANON="6000000").returncode, 75)
 
     def test_down_host_is_reported_and_skipped(self):
@@ -557,6 +556,125 @@ class Rack(unittest.TestCase):
         self.rack("uninstall", CLAUDE_CONFIG_DIR=str(c))
         self.assertEqual(json.loads((c / "settings.json").read_text()), orig); self.assertEqual((c / "CLAUDE.md").read_text().strip(), "mine")
 
+    # --- one dispatcher -----------------------------------------------------------------
+    def dispatcher(self, job, *workers):
+        """`hub` hands out the jobs, the workers take them; `job` is the entry "t" of rack.json."""
+        self.hosts(*workers); (self.farm / "hub/.local/bin").mkdir(parents=True); (self.d / "hub").write_text("hub  # always on\n")
+        self.exe(self.farm / "hub/.local/bin/rack", pathlib.Path(RACK).read_text())
+        (self.repo / ".gitignore").write_text("dist\nnode_modules\n"); (self.repo / "rack.json").write_text(json.dumps({"jobs": {"t": {"mem": 0.1, "disk": 0, "busy": 101, "deps": [], **job}}}))
+        self.sh("git add . && git -c user.name=t -c user.email=t@t commit -qm j")
+    def record(self, where, id_=None):
+        return [json.loads(f.read_text()) for f in sorted((where / ".rack/jobs").glob("*/job.json"))]
+    def finish(self, *sub, rc=0):
+        id_ = self.rack("submit", "t", *sub, "--by", "me").stdout.strip(); r = self.rack("wait", id_, "--timeout", "120", "--lines", "50")
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr); self.log = r.stdout; return id_, r.stdout
+    def test_dispatcher_sends_the_job_and_brings_everything_back(self):
+        self.dispatcher({"on": ["a"], "out": ["dist"], "run": "cat f; pwd; mkdir dist; echo built > dist/x; echo changed > f"}, "a")
+        (self.repo / "f").write_text("edited here"); id_, text = self.finish()
+        self.assertIn("running on a", text); self.assertIn(f"edited here{self.repo.resolve()}", text); self.assertEqual((self.repo / "dist/x").read_text(), "built\n"); self.assertEqual((self.repo / "f").read_text(), "edited here")
+        there, mine = self.record(self.farm / "hub")[0], self.record(self.d / "home")[0]
+        self.assertEqual((there["state"], there["host"], there["origin"], there["by"]), ("passed", "a", id_, "me")); self.assertEqual((mine["state"], mine["host"]), ("passed", "a"))
+        self.assertFalse(pathlib.Path(there["src"]).exists())  # the code doesn't stay on the dispatcher
+        self.assertEqual(len(json.loads(self.rack("jobs", "--json", "--everywhere").stdout)), 1)
+    def test_dispatcher_passes_the_exit_code_on(self):
+        self.dispatcher({"on": ["a"], "run": "echo no good; exit 5"}, "a"); self.assertIn("no good", self.finish(rc=5)[1])
+    def test_dispatcher_that_is_off_is_no_obstacle(self):
+        self.dispatcher({"on": ["a"], "run": "echo hi"}, "a"); shutil.rmtree(self.farm / "hub")
+        self.assertIn("does not answer; choosing a machine from here", self.finish()[1])
+    def test_dispatcher_gives_the_job_back_to_a_sender_with_room(self):
+        self.dispatcher({"on": ["a"], "here": "first", "run": "pwd; echo by hand > made"}, "a"); src = (self.d / "home").resolve()
+        self.assertNotIn("running on a", self.quiet()[1]); self.assertTrue((self.repo / "made").exists())
+        for _ in range(100):
+            there = self.record(self.farm / "hub")[0]
+            if there["state"] == "passed": break
+            time.sleep(.1)
+        self.assertEqual((there["state"], there["home"], there["host"]), ("passed", True, there["who"])); self.no_code_left()
+    def quiet(self, load=(5, 5)):
+        """Submit from a computer that reports this CPU and memory use, whatever the real load is."""
+        src = pathlib.Path(RACK).read_text(); marks = "    return {\"jobs\": board(text),"
+        self.assertIn(marks, src); src = src.replace(marks, f'    kv.update(idle="{100 - load[0]}", mem_total="1000", mem_free="{1000 - 10 * load[1]}") if os.environ["HOME"] == {str(self.d / "home")!r} else None\n' + marks)
+        old = globals()["RACK"]; self.exe(self.d / "rack-load", src); globals()["RACK"] = str(self.d / "rack-load")
+        try: return self.finish()
+        finally: globals()["RACK"] = old
+    def test_dispatcher_sends_the_job_away_from_a_busy_sender(self):
+        self.dispatcher({"on": ["a"], "here": "first", "run": "pwd"}, "a"); self.assertIn("running on a", self.quiet(load=(85, 20))[1])
+        n = json.loads(next((self.farm / "hub/.rack/homes").iterdir()).read_text()); self.assertEqual(round(100 - n["idle"]), 85)
+    def test_dispatcher_last_choice_is_the_sender(self):
+        self.dispatcher({"on": ["a"], "here": "last", "run": "echo $PWD"}, "a"); self.assertIn("running on a", self.quiet()[1])
+        shutil.rmtree(self.farm / "a"); self.assertNotIn("running on a", self.quiet_again()[1])
+    def quiet_again(self):
+        (self.repo / "f").write_text("two"); return self.quiet()
+    def test_dispatcher_goes_on_when_the_sender_restarts(self):
+        self.dispatcher({"on": ["a"], "run": f"touch {self.d}/began; while [ ! -e {self.d}/go ]; do sleep .1; done; echo the end"}, "a")
+        id_ = self.rack("submit", "t").stdout.strip(); self.wait_for(self.d / "began"); d = self.d / "home/.rack/jobs" / id_
+        for _ in range(300):
+            if json.loads((d / "job.json").read_text())["state"] == "running": break
+            time.sleep(.1)
+        pid = json.loads((d / "job.json").read_text())["pid"]; os.killpg(pid, signal.SIGKILL)
+        for _ in range(60):
+            if (state := json.loads(self.rack("jobs", "--json").stdout)[0]["state"]) == "lost": break
+            time.sleep(.5)
+        self.assertEqual(state, "lost"); (self.d / "go").touch()
+        r = self.rack("wait", id_, "--timeout", "60"); self.assertEqual(r.returncode, 0, r.stdout + r.stderr); self.assertEqual(r.stdout.count("the end"), 1)
+    def test_dispatcher_cancel_reaches_the_machine(self):
+        pid = self.d / "pid"; self.dispatcher({"on": ["a"], "run": f"echo $$ > {pid}.new; mv {pid}.new {pid}; sleep 600"}, "a")
+        id_ = self.rack("submit", "t").stdout.strip(); self.wait_for(pid); self.rack("cancel", id_); self.gone(pid)
+        self.assertEqual(json.loads(self.rack("jobs", "--json").stdout)[0]["state"], "cancelled"); self.no_code_left()
+    def test_dispatcher_lists_jobs_that_only_run_at_home(self):
+        self.dispatcher({"here": True, "run": "sleep 3; echo ok"}); self.finish(); there = self.record(self.farm / "hub")[0]
+        self.assertEqual((there["state"], there["home"]), ("passed", True))
+    def test_output_that_was_up_to_date_comes_back_too(self):
+        self.dispatcher({"on": ["a"], "out": ["dist"], "run": "[ -e dist/app ] || { mkdir -p dist; echo built > dist/app; }"}, "a"); self.finish(); shutil.rmtree(self.repo / "dist")
+        self.assertIn("copied back", self.finish("--again")[1]); self.assertEqual((self.repo / "dist/app").read_text(), "built\n")
+    def test_dispatcher_says_when_nothing_came_back(self):
+        self.dispatcher({"on": ["a"], "out": ["dist"], "run": "true"}, "a"); self.assertIn("no files under `out` came back", self.finish()[1])
+    def no_code_left(self):
+        for _ in range(150):
+            left = list((self.farm / "hub/.rack/jobs").glob("*/src"))
+            if not left: return
+            time.sleep(.1)
+        self.fail(f"left on the dispatcher: {left}")
+    def test_job_never_runs_twice_when_both_want_it(self):
+        self.dispatcher({"on": ["a"], "run": "true"}, "a"); d = self.farm / "hub/.rack/jobs/x"; d.mkdir(parents=True)
+        def ask(state):
+            (d / "job.json").write_text(json.dumps({"id": "x", "name": "t", "who": "me", "state": state, "host": None, "pid": None, "submitted": 1}))
+            return subprocess.run([sys.executable, RACK, "_withdraw", "x"], env={**self.env, "HOME": str(self.farm / "hub")}, capture_output=True, text=True).stdout
+        self.assertEqual((ask("running"), ask("queued")), ("no\n", "yours\n"))
+    def test_log_of_a_job_that_another_computer_started(self):
+        import http.client
+        self.dispatcher({"on": ["a"], "run": "echo from the other one"}, "a"); self.finish(); home = self.d / "second"; home.mkdir()
+        src = pathlib.Path(RACK).read_text().replace("socket.gethostname()", "'second'"); self.exe(self.d / "rack-second", src)
+        p = subprocess.Popen([sys.executable, self.d / "rack-second", "ui", "--port", "18791"], env={**self.env, "HOME": str(home)}, stdout=subprocess.PIPE); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
+        def get(path):
+            c = http.client.HTTPConnection("127.0.0.1", 18791); c.request("GET", path, headers={"Host": "localhost:18791"}); r = c.getresponse(); return r.status, json.loads(r.read())
+        js = get("/api/jobs")[1]; self.assertEqual(len(js), 1, js); j = js[0]; self.assertEqual((j["from"], j["log"], j["state"]), ("hub", True, "passed"))
+        self.assertIn("from the other one", get(f"/api/log?id={j['id']}&from=hub")[1]["text"]); self.assertEqual(get(f"/api/log?id={j['id']}&from=elsewhere")[0], 404)
+        p.stdout.close()
+    def test_dispatcher_goes_on_at_once_when_the_sender_has_no_room_after_all(self):
+        import fcntl
+        self.dispatcher({"on": ["a"], "here": "first", "run": "pwd"}, "a"); d = self.d / "home/.rack/slots"; d.mkdir(parents=True)
+        with open(d / "alone", "a") as f:  # another build runs at the sender's, which its load doesn't show
+            fcntl.flock(f, fcntl.LOCK_EX); self.assertIn("running on a", self.quiet()[1])
+        there = self.record(self.farm / "hub")[0]; self.assertLess(there["started"] - there["submitted"], 20)
+    def test_dispatcher_gets_the_history_only_once(self):
+        # over 100 files: git keeps those as they were sent, so sending them twice shows
+        [(self.repo / f"big{i}").write_bytes(os.urandom(10_000)) for i in range(200)]; self.dispatcher({"on": ["a"], "run": "true"}, "a"); self.finish(); self.no_code_left()
+        bare = next((self.farm / "hub/.rack/repos").iterdir()); size = lambda: sum(f.stat().st_size for f in bare.rglob("*") if f.is_file()); before = size()
+        (self.repo / "f").write_text("next change"); self.finish(); self.assertGreater(before, 2_000_000); self.assertLess(size() - before, 200_000)
+    def test_a_machine_that_cannot_get_the_job_is_not_asked(self):
+        self.hosts("a", "b"); m = self.lib(); m.HOSTS = self.d / "hosts"; asked = []; m.probe = lambda h: asked.append(h) or {"host": h}
+        self.assertEqual([n["host"] for n in m.survey(["b"])], ["b"]); self.assertEqual(asked, ["b"]); self.assertEqual(m.survey(["c"]), []); self.assertEqual(len(m.survey([])), 2)
+    def test_page_shows_old_numbers_at_once_and_says_so(self):
+        import http.client
+        self.hosts("a"); s = pathlib.Path(RACK).read_text(); old = "cache[key] = (time.time(), fn())"; self.assertIn(old, s)
+        self.exe(self.d / "rack-old", s.replace(old, "cache.get(key) and time.sleep(8); cache[key] = (time.time() - 300, fn())"))
+        p = subprocess.Popen([sys.executable, self.d / "rack-old", "ui", "--port", "18792"], env=self.env, stdout=subprocess.PIPE); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
+        def get(path):
+            c = http.client.HTTPConnection("127.0.0.1", 18792); c.request("GET", path, headers={"Host": "localhost:18792"}); return json.loads(c.getresponse().read())
+        get("/api/machines"); t0 = time.time(); d = get("/api/machines"); self.assertLess(time.time() - t0, 2); self.assertGreater(d["age"], 290); p.stdout.close()
+    def test_dispatcher_that_takes_jobs_itself_is_listed_once(self):
+        self.hosts("a"); (self.d / "hosts").write_text("a here\n"); self.assertEqual([m["host"] for m in json.loads(self.rack("why", "--json").stdout)["machines"]], ["a"])
+        self.assertEqual(self.rack("pick").stdout.strip(), "a")
 
 if __name__ == "__main__":
     unittest.main()

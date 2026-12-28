@@ -77,9 +77,9 @@ esac
 board
 '''
 
-# macOS: top's first sample is meaningless, so take 3 and keep the last 2.
+# macOS: iostat's first line is the average since the start of the computer, so take 3 and keep the last 2. (top needs over 10 s on a Mac with 1000 processes.)
 PROBE = FOREIGN + BOARD + r'''
-PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH LC_ALL=C; echo "node=$(uname -n)"
 if [ "$(uname)" = Darwin ]; then
   echo "model=$(sysctl -n machdep.cpu.brand_string)"; echo "cores=$(sysctl -n hw.ncpu)"; echo "phys=$(sysctl -n hw.physicalcpu)"
   total=$(($(sysctl -n hw.memsize) / 1048576))
@@ -90,7 +90,7 @@ if [ "$(uname)" = Darwin ]; then
     /^Pages occupied by compressor/ {u+=$NF} END {printf "%d", u*p/1048576}')
   echo "mem_total=$total"; echo "mem_free=$((total > used ? total - used : 0))"
   if pmset -g batt | grep -q "Battery Power"; then echo ac=0; else echo ac=1; fi
-  echo "idle=$(top -l 3 -s 1 -n 0 | awk '/^CPU usage/ {gsub("%",""); print $7}' | tail -2 | sort -n | head -1)"
+  echo "idle=$(iostat -n 0 -c 3 -w 1 | awk '$3 ~ /^[0-9]+$/ {print $3}' | tail -2 | sort -n | head -1)"
 else
   echo "model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"; echo "cores=$(getconf _NPROCESSORS_ONLN)"; echo "phys=$(lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
   awk '/^MemTotal/ {printf "mem_total=%d\n",$2/1024} /^MemAvailable/ {free=$2; exact=1} /^(MemFree|Buffers|Cached):/ && !exact {free+=$2} END {printf "mem_free=%d\n",free/1024}' /proc/meminfo
@@ -220,12 +220,14 @@ cd "$ws"
 # 1) tracked + new files come back as a commit, 2) ignored build/test output as a tar
 git add -A && tree=$(git write-tree) && out=$(GIT_AUTHOR_NAME=rack GIT_AUTHOR_EMAIL=rack@local GIT_COMMITTER_NAME=rack GIT_COMMITTER_EMAIL=rack@local git commit-tree "$tree" -p "$sha" -m out) && git update-ref "refs/rack/out/$id" "$out"
 eval "set -- $outs"
-{ [ -n "$only" ] || find . \( -name node_modules -o -name .git -o -path '*/.next/cache' \) -prune -o -type d \( -name dist -o -name build -o -name out -o -name coverage -o -name test-results -o -name playwright-report -o -name .next \) -print
-  for o in "$@"; do echo "$o"; done; } | while IFS= read -r p; do
-  find "$p" \( -name node_modules -o -path '*/.next/cache' \) -prune -o -type f -newer "$mark" -print; done 2>/dev/null |
+{ [ -n "$only" ] || find . \( -name node_modules -o -name .git -o -path '*/.next/cache' \) -prune -o -type d \( -name dist -o -name build -o -name out -o -name coverage -o -name test-results -o -name playwright-report -o -name .next \) -print; } | while IFS= read -r p; do
+  find "$p" \( -name node_modules -o -path '*/.next/cache' \) -prune -o -type f -newer "$mark" -print; done 2>/dev/null >"$root/out/$id.names"
+# what the job promises comes back even when a build tool found it up to date and didn't write it again
+for o in "$@"; do if [ "$rc" = 0 ]; then find "$o" -name node_modules -prune -o -type f -print; else find "$o" -name node_modules -prune -o -type f -newer "$mark" -print; fi; done 2>/dev/null >>"$root/out/$id.names"
+cat "$root/out/$id.names" |
   sort -u | git check-ignore --stdin >"$root/out/$id.list" 2>/dev/null
 [ ! -s "$root/out/$id.list" ] || tar -cf "$root/out/$id.tar" -T "$root/out/$id.list"
-rm -f "$root/out/$id.list"
+rm -f "$root/out/$id.list" "$root/out/$id.names"
 exit "$rc"
 """
 
@@ -280,7 +282,7 @@ def board(text):
 def tag(cmd):
     """Who and what, shown to everybody who uses the same machines."""
     me = socket.gethostname().split(".")[0]; d = pathlib.Path(os.environ["RACK_JOB"]) if os.environ.get("RACK_JOB") else None
-    j = load(d) or {} if d else {}; id_ = j.get("id") or f"{os.getpid()}-{int(time.time())}"
+    j = load(d) or {} if d else {}; id_ = j.get("origin") or j.get("id") or f"{os.getpid()}-{int(time.time())}"; me = j.get("origin_from") or me
     return {"id": id_, "key": re.sub(r"[^\w.-]", "_", f"{me}-{id_}"), "name": j.get("name") or masked(cmd)[:60], "by": j.get("by") or asker(os.getcwd()), "who": j.get("who") or myself(),
             "what": j.get("what") or plain(os.environ.get("RACK_NOTE", "")), "project": j.get("project") or project(os.getcwd()), "from": me, "prio": j.get("prio") or "normal"}
 
@@ -310,7 +312,7 @@ def parse(text):
             app = re.search(r"([^/]+)\.app/", f[5])  # helpers count as their app
             try: procs.append({"pid": int(f[1]), "age": seconds(f[2]), "cpu": float(f[3]), "mb": int(f[4]) // 1024, "app": app.group(1) if app else os.path.basename(f[5])})
             except ValueError: continue
-    return {"jobs": board(text), "model": re.sub(r"\((R|TM)\)| CPU| @.*", "", kv.get("model", "")).strip(), "phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "github": github, "disks": disks, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
+    return {"jobs": board(text), "node": kv.get("node", "").split(".")[0], "model": re.sub(r"\((R|TM)\)| CPU| @.*", "", kv.get("model", "")).strip(), "phys": int(kv.get("phys") or 0) or int(kv["cores"]), "disk_total": int(kv.get("disk_total") or 0), "procs": procs, "foreign": foreign, "github": github, "disks": disks, "cores": int(kv["cores"]), "mem_total": int(kv["mem_total"]),
             "mem_free": int(kv["mem_free"]), "ac": kv["ac"] == "1",
             "idle": float(kv["idle"]), "disk_free": int(kv["disk_free"])}
 
@@ -374,17 +376,18 @@ def slots(n, a):
 
 
 def hosts_of():
-    """Machine names in file order. A line `name off` is a machine that is shown but takes no jobs."""
+    """Machine names in file order. A line `name off` is a machine that is shown but takes no jobs; `name here` is this very computer, for a dispatcher that also takes jobs."""
     return {f[0]: f[1:] == ["off"] for l in HOSTS.read_text().splitlines() if (f := l.split("#")[0].split())} if HOSTS.exists() else {}
 
 
-def survey():
+def survey(only=None):
     if not HOSTS.exists(): sys.exit(f"rack: no host file at {HOSTS}; put one SSH alias per line in it")
-    if any(len(f := l.split("#")[0].split()) > 2 or f[1:] not in ([], ["off"]) for l in HOSTS.read_text().splitlines()): sys.exit(f"rack: {HOSTS}: one name per line, with `off` after it if the machine takes no jobs")
+    if any(len(f := l.split("#")[0].split()) > 2 or f[1:] not in ([], ["off"], ["here"]) for l in HOSTS.read_text().splitlines()): sys.exit(f"rack: {HOSTS}: one name per line, with `off` after it if the machine takes no jobs")
     known = hosts_of(); hosts = list(known)
     if not hosts: sys.exit(f"rack: {HOSTS} lists no hosts")
     if any(h.startswith("-") for h in hosts): sys.exit("rack: bad host name")
-    with cf.ThreadPoolExecutor(len(hosts)) as ex:
+    if only: hosts = [h for h in hosts if h in only]  # a slow machine that can't get the job anyway holds up nobody
+    with cf.ThreadPoolExecutor(len(hosts) or 1) as ex:
         return [{**n, "off": known[n["host"]]} for n in ex.map(probe, hosts)]
 
 
@@ -634,7 +637,7 @@ def auto(a):
 
 
 def auto_loop(a, cmd, top, shippable, t, lined, leave):
-    broken = {}; sha, deadline, skip, told = None, time.time() + a.wait, set(), False
+    broken = {}; passed = 0; sha, deadline, skip, told = None, time.time() + a.wait, set(), False
     while True:
         me = {"host": HERE, "error": "pinned"} if a.on and not a.here else probe_local()
         why = too_busy(me, a, local=True); start = time.time()
@@ -653,15 +656,28 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             with lock:
                 alone = None if a.shared else lock_alone()
                 if not alone and not a.shared: return None
+                if a.claim and hub_call(*a.claim.split(":", 1)[:1], "_withdraw", a.claim.split(":", 1)[1]) != b"yours\n":
+                    if alone: alone.close()
+                    return None  # the dispatcher found a machine at this very moment, or doesn't answer
                 leave(); job_state(state="running", host=HERE, started=time.time())
                 if a.sha: job_state(tree=git("rev-parse", snapshot(top, a.send) + "^{tree}"))  # it runs in your folder, which may have changed while it waited
                 try: return record("here", start, run_local(cmd), cmd)
                 finally:
                     if alone: alone.close()
-        if a.here in ("first", "only") and (rc := at_home(a.near)) is not None: return rc
+        if a.here in ("first", "only", "try") and (rc := at_home(a.near)) is not None: return rc
+        if a.here == "try": return NONE_FREE
+        def offer(most):
+            """The sender's computer has room by its own report: it gets the job, unless it doesn't fetch it soon."""
+            nonlocal passed
+            n = next((n for n in reported(90) if n["from"] == t["from"]), None)
+            if not n or time.time() < passed or by_hand(n) or max(used(n)) >= most or not job_state(offer=True): return
+            end = time.time() + 25   # when it takes the job, it stops us
+            while time.time() < end and (load(pathlib.Path(os.environ["RACK_JOB"])) or {}).get("offer"): time.sleep(.5)
+            job_state(offer=False); passed = time.time() + 60
+        if a.home == "first": offer(a.near)
         roomy = not a.on and not a.here and "error" in me or (not a.here and not why and max(used(me)) <= a.near)
         if roomy and (rc := here()) is not None: return rc
-        nodes = [n for n in survey() if n["host"] not in skip and (not a.on or n["host"] in a.on)] if shippable and a.here != "only" else []
+        nodes = [n for n in survey(a.on) if n["host"] not in skip] if shippable and a.here != "only" else []
         ready = [n for n in nodes if not too_busy(n, a)]
         if a.on and older_waiting(a.on): ready = []
         seen = {}
@@ -672,17 +688,19 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             if sha is None:
                 sha = a.sha or snapshot(top, a.send)
                 common = os.path.realpath(os.path.join(os.getcwd(), git("rev-parse", "--git-common-dir")))
-                repo = hashlib.sha256(common.encode()).hexdigest()[:12] + ".git"  # worktrees share one copy
+                repo = a.repo or hashlib.sha256(common.encode()).hexdigest()[:12] + ".git"  # worktrees share one copy
                 sub, deps = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top)), [] if a.no_deps else a.deps or dep_dirs(top)
             if not our_turn(seen[n["host"]] if n["host"] in seen else ticket(n["host"], "look", t), t): continue
             if not ship(n["host"], repo, sha): skip.add(n["host"]); say(f"could not send code to {n['host']}"); continue
-            say(f"running on {n['host']}"); job_state(state="running", host=n["host"], started=time.time())
+            if not begin(n["host"]): return NONE_FREE  # its owner has just taken it home
+            say(f"running on {n['host']}")
             rc = run_remote(n, a, repo, sha, cmd, top, sub, deps, t, leave)
             if rc is not None: return record(n["host"], start, rc, cmd)
             failed = setup_failed.pop(n["host"], 0); broken[n["host"]] = broken.get(n["host"], 0) + failed
             say(f"{n['host']} could not take the job" if failed else f"{n['host']} is full right now"); job_state(state="queued", host=None, started=None)
             if a.on and broken[n["host"]] >= 2: say("setting up the job failed twice; giving up (see above)"); return 1
         if a.here in ("first", "last") and (rc := at_home(a.busy)) is not None: return rc
+        if a.home: offer(a.busy)
         if not why and not a.on and not a.here and (rc := here()) is not None: return rc  # over 70% but nobody else can: still OK here
         why = why or "all job slots here are taken"
         if a.on or a.here:
@@ -765,6 +783,7 @@ OPEN = ("queued", "running")
 def load(d):
     try: j = json.loads((d / "job.json").read_text())
     except (OSError, ValueError): return None
+    if j["state"] == "running" and j.get("home") and time.time() - j["told"] > 600: j["state"] = "lost"  # its computer has stopped telling us
     if j["state"] in OPEN and j.get("pid"):
         try: os.kill(j["pid"], 0)
         except ProcessLookupError: j["state"] = "lost"
@@ -772,15 +791,22 @@ def load(d):
     return j
 
 
-def store(d, **kv):
+def store(d, when=None, **kv):
+    """Change a job's record; with `when`, only if that holds at this moment. Says whether it did."""
     with open(d / "lock", "a") as l:
         fcntl.flock(l, fcntl.LOCK_EX)
         j = json.loads((d / "job.json").read_text()) if (d / "job.json").exists() else {}
-        j.update(kv); (d / "tmp").write_text(json.dumps(j)); (d / "tmp").replace(d / "job.json")
+        if when and not when(j): return False
+        j.update(kv); (d / "tmp").write_text(json.dumps(j)); (d / "tmp").replace(d / "job.json"); return True
 
 
 def job_state(**kv):
-    if os.environ.get("RACK_JOB"): store(pathlib.Path(os.environ["RACK_JOB"]), **kv)
+    if os.environ.get("RACK_JOB"): return store(pathlib.Path(os.environ["RACK_JOB"]), **kv)
+
+
+def begin(host):
+    d = os.environ.get("RACK_JOB")
+    return not d or store(pathlib.Path(d), when=lambda j: not j.get("home"), state="running", host=host, started=time.time())
 
 
 def all_jobs(): return [j for d in sorted(JOBS.glob("*")) if (j := load(d))] if JOBS.exists() else []
@@ -834,7 +860,7 @@ def suspects(nodes, js, hist, now=None):
     """What an agent should look at. Nothing is stopped here: the agent decides."""
     now = now or time.time(); out = []
     def add(host, kind, what, do, job=None): out.append({"host": host, "kind": kind, "what": what, "do": do, "job": job})
-    live = [j for j in js if j["state"] in OPEN and not j.get("from")]
+    live = [j for j in js if j["state"] in OPEN and not j.get("from") and not j.get("home")]
     for j in live:
         name = f"{j['name']} ({j['id']}, {j.get('prio') or 'normal'} priority, by {asked(j)})"; stop = f"rack logs {j['id']}, then rack cancel {j['id']} if it hangs"
         if j["state"] == "queued":
@@ -863,9 +889,11 @@ def suspects(nodes, js, hist, now=None):
 
 
 def machines(a):
+    itself = HOSTS.exists() and any(l.split("#")[0].split()[1:] == ["here"] for l in HOSTS.read_text().splitlines())
     with cf.ThreadPoolExecutor(1) as ex:
-        me = ex.submit(probe_local); rest = survey() if HOSTS.exists() else []
-        return [me.result(), *rest]
+        me = None if itself else ex.submit(probe_local); rest = survey() if HOSTS.exists() else []
+        nodes = [*([me.result()] if me else []), *rest]
+    return nodes + [n for n in reported(300) if n["node"] not in [x.get("node") for x in nodes]]
 
 
 def speed(a):
@@ -975,7 +1003,7 @@ def places(r):
     here = r.get("here"); return [HERE] if here is True else [HERE, *r["on"]] if here == "first" else [*r["on"], HERE] if here else r["on"]
 
 
-def public(j): return {k: v for k, v in j.items() if k not in ("argv", "sets", "cwd", "pid", "tree")}
+def public(j): return {k: v for k, v in j.items() if k not in ("argv", "sets", "cwd", "pid", "tree", "spec", "off")}
 
 
 def out(a, data, text):
@@ -1013,31 +1041,41 @@ def submit(a):
         d = JOBS / f"{base}-{i:02d}"
         try: d.mkdir(); break
         except FileExistsError: continue
-    os.chmod(d, 0o700); run_ = "".join(sets) + r["run"]; me = os.path.abspath(__file__)
-    argv = [sys.executable, me, *(["--disk", str(r["disk"])] if "disk" in r else []), *(["--mem", str(r["mem"])] if "mem" in r else []),
-            "auto", "--wait", str(r.get("wait", 7200)), "--busy", str(r.get("busy", 90)), "--sha", sha, "--only-out"]
-    if r.get("here"): argv += ["--here", "only" if r["here"] is True else r["here"]]
-    if r.get("here") is not True: argv += ["--on", ",".join(r["on"])]
-    if r.get("alone"): argv += ["--alone"]
-    if not r.get("alone", True): argv += ["--shared"]
-    for x in r.get("send", []): argv += ["--send", os.path.join(top, x)]
-    for o in r.get("out", []): argv += ["--out", o]
+    os.chmod(d, 0o700); run_ = "".join(sets) + r["run"]; me = os.path.abspath(__file__); here = {True: "only", False: None}.get(r.get("here", False), r.get("here")); on = [] if here == "only" else r["on"]
+    pre = [*(["--disk", str(r["disk"])] if "disk" in r else []), *(["--mem", str(r["mem"])] if "mem" in r else []), "auto"]
+    wait_, busy, flags = ["--wait", str(r.get("wait", 7200))], str(r.get("busy", 90)), ["--sha", sha, "--only-out"]
+    if r.get("alone"): flags += ["--alone"]
+    if not r.get("alone", True): flags += ["--shared"]
+    for o in r.get("out", []): flags += ["--out", o]
+    send = [y for x in r.get("send", []) for y in ("--send", os.path.join(top, x))]
     deps = r.get("deps", [])
-    if "deps" not in r and r.get("here") is not True:  # by default a job gets the packages that are installed here; a fresh checkout has none
+    if "deps" not in r and here != "only":  # by default a job gets the packages that are installed here; a fresh checkout has none
         lacks = [x for x in dict.fromkeys((r.get("dir", "."), ".")) if os.path.exists(os.path.join(top, x, "package-lock.json")) and not os.path.isdir(os.path.join(top, x, "node_modules"))]
         if lacks[:1] == [r.get("dir")]: deps = [*dep_dirs(top), lacks[0]]
         elif lacks: say(f'no packages are installed in {", ".join(lacks)}, so the job gets none there. If it needs them, add "deps": {json.dumps(lacks)} to {a.name} in rack.json; if not, "deps": []')
-    for x in deps: argv += ["--deps", x]
-    if "deps" in r and not r["deps"]: argv += ["--no-deps"]
-    argv += ["--", run_]
+    install_ = lambda ds, none: [y for x in ds for y in ("--deps", x)] or ["--no-deps"] * none
+    argv = [sys.executable, me, *pre, *wait_, "--busy", busy, *flags, *send, *(["--here", here] if here else []), *(["--on", ",".join(on)] if on else []), *install_(deps, "deps" in r), "--", run_]; spec = None
+    if hub():
+        common = os.path.realpath(os.path.join(top, git("-C", top, "rev-parse", "--git-common-dir")))
+        spec = {"hub": hub(), "here": here, "sha": sha, "repo": hashlib.sha256(common.encode()).hexdigest()[:12] + ".git", "out": r.get("out", []), "top": top, "direct": argv,
+                "home": [sys.executable, me, *pre, *(wait_ if here == "only" else ["--wait", "0"]), "--busy", busy, "--near", "70" if here == "first" else busy, *flags, *send, "--here", "only" if here == "only" else "try"], "run": run_,
+                "there": {"argv": [*pre, *wait_, "--busy", busy, *flags, *install_(deps or ([] if "deps" in r else dep_dirs(top)), True)], "machines": on, "home": here if on else None, "dir": r.get("dir", "."), "sha": sha, "run": run_}}
+        argv = [sys.executable, me, "_follow", d.name]
     cwd = os.path.join(top, r.get("dir", "."))
     store(d, id=d.name, name=a.name, by=asker(top), who=myself(), what=plain(os.environ.get("RACK_NOTE", "").strip() or r.get("about") or ""), project=project(top), on=places(r),
-          state="queued", host=None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None)
-    p = subprocess.Popen([sys.executable, me, "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True)
-    store(d, pid=p.pid); out(a, public(load(d)), d.name)
-    for old in sorted(JOBS.glob("*"))[:-200]:
-        if (load(old) or {}).get("state") not in OPEN: shutil.rmtree(old, ignore_errors=True)
+          state="queued", host=None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None, spec=spec)
+    start_job(d); out(a, public(load(d)), d.name)
     return 0
+
+
+def start_job(d):
+    """Its own process, which outlives the command that asked for it."""
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+    store(d, when=lambda j: not j.get("home"), pid=p.pid)
+    for old in sorted(JOBS.glob("*"))[:-200]:
+        if (load(old) or {}).get("state") not in OPEN: tidy(load(old)); shutil.rmtree(old, ignore_errors=True)
+    for j in all_jobs():
+        if j.get("src") and j["state"] not in OPEN and time.time() - (j.get("ended") or j["submitted"]) > 3 * 86400: tidy(j)  # its owner never came back
 
 
 def job_main(a):
@@ -1048,7 +1086,204 @@ def job_main(a):
         p.terminate(); state, rc = "cancelled", 130
         try: p.wait(20)
         except subprocess.TimeoutExpired: p.kill()
-    store(d, state=state, rc=rc, ended=time.time()); return rc
+    store(d, when=lambda j: not j.get("home"), state=state, rc=rc, ended=time.time())
+    if state == "cancelled": tidy(load(d))  # also when its owner took it home
+    return rc
+
+
+# ---- one dispatcher: a computer that is always on queues and starts everybody's named jobs ---
+# ~/.config/rack/hub names it. The sender keeps its own record and log, as if it had started the job itself, so all other commands stay the same.
+# Nobody logs in to a sender: it asks for the state of its job, and runs it at home itself when its rack.json allows that.
+def hub():
+    f = HOSTS.with_name("hub")
+    return next((x for l in (f.read_text().splitlines() if f.exists() else []) if (x := l.split("#")[0].strip()) and not x.startswith("-")), None)
+
+
+def hub_call(host, *args, data=b"", timeout=40):
+    """What the dispatcher's rack printed, or None when it can't be reached or refused."""
+    try: p = subprocess.run([*SSH, host, "~/.local/bin/rack " + shlex.join(map(str, args))], input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired: return None
+    return p.stdout if p.returncode == 0 else None
+
+
+HOMES = pathlib.Path.home() / ".rack/homes"
+
+
+def report(h):
+    """How busy this computer is, for the dispatcher, which can't look for itself."""
+    n = probe_local()
+    if "error" not in n: hub_call(h, "_load", data=json.dumps({**n, "host": myself(), "from": socket.gethostname().split(".")[0]}).encode(), timeout=20)
+
+
+def take_report(a):
+    n = json.load(sys.stdin); HOMES.mkdir(parents=True, exist_ok=True); f = HOMES / re.sub(r"[^\w-]", "_", n["from"]); used(n), by_hand(n)
+    t = f.with_name(f".{f.name}.{os.getpid()}"); t.write_text(json.dumps({**n, "host": plain(n["host"], 60)})); t.replace(f); return 0
+
+
+def reported(age):
+    """The computers that told us their load lately."""
+    out = []
+    for f in HOMES.glob("[!.]*") if HOMES.exists() else []:
+        try:
+            if time.time() - f.stat().st_mtime < age: out.append(json.loads(f.read_text()))
+        except (OSError, ValueError): continue
+    return out
+
+
+def hub_id(j): return f"{j['id']}-" + re.sub(r"[^\w-]", "_", socket.gethostname().split(".")[0])
+
+
+def follow(a):
+    """The sender's side: hand the job over, copy its state and log to here, run it here when that is allowed and there is room."""
+    d = JOBS / a.id; j = load(d); s = j["spec"]; h, hid, child = s["hub"], hub_id(j), None; over = threading.Event()
+    card = {**{k: j.get(k) for k in ("name", "by", "who", "what", "project", "on", "prio", "max", "quiet")}, "origin": j["id"], "origin_from": socket.gethostname().split(".")[0], "id": hid}
+    def spawn(argv):
+        nonlocal child
+        child = subprocess.Popen(argv); return child
+    def home(claim):
+        """Exit code when it ran here, else None."""
+        p = spawn([*s["home"], *(["--claim", f"{h}:{hid}"] if claim else []), "--", s["run"]]); told = 0
+        while True:
+            try: rc = p.wait(2); break
+            except subprocess.TimeoutExpired: pass
+            if load(d).get("host") == HERE and time.time() - told > 60: tell("running"); told = time.time()
+        if load(d).get("host") != HERE and not (s["here"] == "only"): return None
+        tell("passed" if rc == 0 else "failed", rc); return rc
+    def tell(state, rc=None): hub_call(h, "_tell", data=json.dumps({**card, "state": state, "rc": rc}).encode(), timeout=20)
+    try:
+        if s["here"] == "only": return home(False)
+        if not j.get("handed"):
+            if s["here"]: report(h)
+            order = json.dumps({**card, **s["there"], "repo": s["repo"]}).encode()
+            if not (ship(h, s["repo"], s["sha"]) and any(hub_call(h, "_accept", data=order) for _ in range(3))):
+                say(f"{h}, which hands out the jobs, does not answer; choosing a machine from here"); return spawn(s["direct"]).wait()
+            store(d, handed=True)
+        off, silent, last = j.get("off") or 0, None, None
+        def keep():
+            while not over.wait(30):
+                if load(d).get("state") == "queued": report(h)
+        if s["here"]: threading.Thread(target=keep, daemon=True).start()
+        while True:
+            r = hub_call(h, "_poll", hid, off, load(d).get("prio") or "normal")
+            if r is None:
+                if not silent: say(f"no answer from {h}; the job goes on without us, asking again"); silent = time.time()
+                if time.time() - silent > 86400: return 255
+                time.sleep(10); continue
+            silent = None; head, _, text = r.partition(b"\n"); now = json.loads(head)
+            if text: sys.stdout.buffer.write(text.replace(now["src"].encode(), s["top"].encode())); sys.stdout.flush(); off += len(text); store(d, off=off)
+            if now["state"] not in OPEN:
+                if text: continue  # there may be more
+                break
+            if (now["state"], now["host"]) != last: last = now["state"], now["host"]; store(d, state=now["state"], host=now["host"], started=time.time() - now["ran"] if now["state"] == "running" else None)
+            if now["state"] == "queued" and now["offer"]:
+                if (rc := home(True)) is not None: return rc
+                hub_call(h, "_decline", hid)
+            time.sleep(2)
+        store(d, host=now["host"], started=time.time() - now["ran"]); rc = now["rc"] if now["rc"] is not None else 255
+        if now["state"] in ("lost", "cancelled"): say(f"{now['state']} on {h}")
+        if s["out"] and now["host"]:
+            p = subprocess.Popen([*SSH, h, f"~/.local/bin/rack _results {shlex.quote(hid)}"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            t = subprocess.run(["tar", "-xf", "-", "-C", s["top"]], stdin=p.stdout); p.stdout.close()
+            if p.wait() == 3: say("no files under `out` came back")
+            elif p.returncode or t.returncode: say(f"could not copy the results from {h}"); rc = rc or 74
+            else: say("build/test output copied back")
+        hub_call(h, "_drop", hid); return rc
+    except KeyboardInterrupt:
+        if child and child.poll() is None:
+            child.terminate()
+            try: child.wait(15)
+            except subprocess.TimeoutExpired: child.kill()
+            tell("cancelled", 130)
+        else: hub_call(h, "_stop", hid, timeout=15)
+        return 130
+
+
+def revive(d):
+    """This computer was restarted while the dispatcher had the job: follow it again."""
+    j = load(d)
+    if j and j["state"] == "lost" and j.get("handed") and not j.get("home") and store(d, when=lambda x: x["pid"] == j["pid"], pid=os.getpid()): start_job(d)
+
+
+def hub_job(id_):
+    if not re.fullmatch(r"[\w-]+", id_): sys.exit("rack: bad job id")
+    return JOBS / id_
+
+
+CARD = ("id", "name", "by", "who", "what", "project", "on", "prio", "max", "quiet", "origin", "origin_from")
+
+
+def accept(a):
+    """On the dispatcher: a job from another computer. The code is here already; it gets a checkout of its own, which also collects the results."""
+    o = json.load(sys.stdin); d = hub_job(o["id"]); bare = pathlib.Path.home() / ".rack/repos" / os.path.basename(o["repo"])
+    if (d / "job.json").exists(): print("known"); return 0
+    d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); src = d.resolve() / "src"
+    subprocess.run(["git", "-C", bare, "worktree", "prune"]); shutil.rmtree(src, ignore_errors=True)
+    if subprocess.run(["git", "-C", bare, "worktree", "add", "-q", "-f", "--detach", src, o["sha"]], stdout=sys.stderr).returncode: return 1
+    subprocess.run(["git", "-C", bare, "update-ref", "refs/rack/keep", o["sha"]])  # stays when the job's own ref goes: the next job then sends only what is new
+    argv = [sys.executable, os.path.abspath(__file__), *o["argv"], "--on", ",".join(o["machines"]), *(["--home", o["home"]] if o.get("home") else []), "--repo", bare.name, "--", o["run"]]
+    store(d, **{k: o.get(k) for k in CARD}, state="queued", host=None, tree=o["sha"], sets=[], submitted=time.time(), argv=argv, cwd=str(src / o["dir"]), pid=None, src=str(src), bare=str(bare), sha=o["sha"])
+    start_job(d); print("accepted"); return 0
+
+
+def told(a):
+    """On the dispatcher: a job that its owner runs at home, for the list."""
+    o = json.load(sys.stdin); d = hub_job(o["id"]); d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); old = load(d) or {}
+    if not old: (d / "log").write_text(f"This job runs on the computer of {plain(o['who'])}. Its log is there.\n")
+    now = time.time(); store(d, **{k: o.get(k) for k in CARD}, state=o["state"], rc=o.get("rc"), host=o["who"], home=True, pid=None, told=now, tree=None, sets=[],
+                             submitted=old.get("submitted") or now, started=old.get("started") or now, ended=None if o["state"] == "running" else now); return 0
+
+
+def poll(a):
+    d = hub_job(a.id); j = load(d)
+    if not j: print(json.dumps({"state": "lost", "host": None, "rc": None, "ran": 0, "offer": False, "src": "/"})); return 0
+    if j["state"] == "queued" and a.prio != j.get("prio"): store(d, prio=a.prio)
+    print(json.dumps({**{k: j.get(k) for k in ("state", "host", "rc", "offer", "src")}, "ran": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}), flush=True)
+    with open(d / "log", "rb") as f: f.seek(a.off); sys.stdout.buffer.write(f.read(1 << 20))
+    sys.stdout.flush(); return 0
+
+
+def decline(a):
+    """Its owner was offered the job but has no room after all: look for a machine again at once."""
+    store(hub_job(a.id), when=lambda j: j["state"] == "queued", offer=False); return 0
+
+
+def withdraw(a):
+    """Its owner has room and wants to run it at home: yes, unless a machine has it already."""
+    d = hub_job(a.id); j = load(d)
+    if not j or not store(d, when=lambda x: x["state"] == "queued" and not x.get("home"), home=True, told=time.time(), state="running", host=j["who"], started=time.time(), pid=None): print("no"); return 0
+    with open(d / "log", "a") as f: f.write(f"rack: {j['who']} runs it at home; the rest of the log is there\n")
+    if j.get("pid"):
+        try: os.kill(j["pid"], signal.SIGTERM)
+        except ProcessLookupError: pass
+    print("yours"); return 0
+
+
+def stop(a):
+    j = load(hub_job(a.id))
+    if j and j["state"] in OPEN and j.get("pid"): os.kill(j["pid"], signal.SIGTERM)
+    return 0
+
+
+def results(a):
+    """Everything git ignores in the job's checkout: nothing runs there, so that is what came back from the machine."""
+    src = load(hub_job(a.id))["src"]; names = subprocess.run(["git", "-C", src, "ls-files", "-z", "-o", "-i", "--exclude-standard"], capture_output=True, check=True).stdout
+    if not names: sys.stdout.buffer.write(b"\0" * 10240); return 3  # an empty archive
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(names); f.flush(); return subprocess.run(["tar", "-cf", "-", "-C", src, "--null", "-T", f.name]).returncode
+
+
+def tidy(j):
+    """The code and the results of a job go, the record and the log stay."""
+    if not j or not j.get("src") or not os.path.exists(j["src"]): return
+    subprocess.run(["git", "-C", j["bare"], "worktree", "remove", "--force", j["src"]], stderr=subprocess.DEVNULL); shutil.rmtree(j["src"], ignore_errors=True)
+    subprocess.run(["git", "-C", j["bare"], "update-ref", "-d", f"refs/rack/{j['sha']}"], stderr=subprocess.DEVNULL)
+
+
+def drop(a):
+    """The owner has everything."""
+    j = load(hub_job(a.id))
+    if j and j["state"] not in OPEN: tidy(j)
+    return 0
 
 
 def step(j):
@@ -1077,14 +1312,20 @@ def elsewhere():
         except subprocess.TimeoutExpired: return []
         try: return [{**j, "who": j.get("who") or h, "from": h} for j in json.loads(p.stdout)]
         except ValueError: return []  # no rack there (a pure worker) or unreachable
-    hosts = list(hosts_of())
+    hosts = [*hosts_of(), *[h for h in [hub()] if h and h not in hosts_of()]]; me = socket.gethostname().split(".")[0]
     if not hosts: return []
-    with cf.ThreadPoolExecutor(len(hosts)) as ex: return [j for js in ex.map(ask, hosts) for j in js]
+    with cf.ThreadPoolExecutor(len(hosts)) as ex: js = [j for js in ex.map(ask, hosts) for j in js]
+    return once(sorted((j for j in js if j.get("origin_from") != me), key=lambda j: not j.get("origin")))  # the dispatcher's own record before its copy on the sender
+
+
+def once(js):
+    """A job that went through the dispatcher is on record there and with its sender: the first one counts."""
+    return list({(j.get("origin") or j["id"], j["name"], j.get("who")): j for j in reversed(js)}.values())[::-1]
 
 
 def others(nodes, have):
     """What other computers and agents wait for or run on the pool, read from the machines themselves."""
-    known = {(j["id"], j["name"]) for j in have}; me = socket.gethostname().split(".")[0]; now = time.time(); out = {}
+    known = {(j.get("origin") or j["id"], j["name"]) for j in have}; me = socket.gethostname().split(".")[0]; now = time.time(); out = {}
     for n in nodes:
         for j in n.get("jobs", []):
             if (j["id"], j["name"]) in known or j["from"] == me: continue
@@ -1186,16 +1427,16 @@ button{font:inherit;font-size:13px;margin-top:8px;padding:6px 12px;border:1px so
 pre{margin:0;padding:12px;max-height:440px;overflow:auto;font:12.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style>
 <h1>Build pool</h1><p id=all></p><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job, and what it does<th>Runs on<th>Asked by<th>Time<th>Priority<th>Why it failed<th>ID</thead><tbody id=j></tbody></table></div>
 <h2 id=t>Log</h2><div class=w><pre id=l>Pick a job to see its log.</pre></div><script>
-const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null,all=[];
+const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null,from='',all=[];
 const two=(x,...more)=>{const c=e('td','','y');c.append(e('b',x));for(const m of more)if(m)c.append(e('br'),e('small',m));return c},
  on=()=>{for(const d of document.querySelectorAll('[data-h]'))d.replaceChildren(...all.filter(j=>j.state==='running'&&j.host===d.dataset.h).map(j=>{const p=e('p');p.append(e('span','Runs '+j.name,'running'),e('br'),e('small','for '+j.who+', '+j.by));return p}))};
 const get=async u=>(await fetch(u)).json(),dur=s=>Math.floor(s/60)+'m '+String(Math.floor(s%60)).padStart(2,'0')+'s';
-async function machines(){try{const d=await get('/api/machines'),a=d.machines;$('all').textContent=d.total;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));const w=e('div');w.dataset.h=n.host;c.append(w);
+async function machines(){let old=false;try{const d=await get('/api/machines'),a=d.machines;old=d.age>60;$('all').textContent=(old?'Asking the machines again. Until they answer you see how it was '+Math.round(d.age/60)+' min ago. ':'')+d.total;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));const w=e('div');w.dataset.h=n.host;c.append(w);
  if(n.error){c.append(e('small','Offline: '+n.error));return c}c.append(e('small',n.phys+' cores ('+n.threads+' threads) · '+n.memTotal.toFixed(0)+' GB memory'));if(n.model)c.append(e('br'),e('small',n.model));if(n.power){const best=Math.max(...a.map(x=>x.power||0)),r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:best,value:n.power});g.ariaLabel='Power';r.title='One core: '+n.core+' points';r.append(e('span','Power'),g,e('span',String(n.power)));c.append(r)}for(const[k,v]of[['CPU',n.cpu],['Memory',n.mem],['Disk',n.diskUsed]]){const r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:100,high:80,low:70,optimum:0,value:v});g.ariaLabel=k;r.append(e('span',k),g,e('span',Math.round(v)+'%'));c.append(r)}
- c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));for(const d of n.disks)c.append(e('br'),e('small',d.at+': '+d.free+' of '+d.total+' GB free'));if(n.off)c.append(e('br'),e('small','Takes no jobs yet'));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}));on()}finally{setTimeout(machines,12000)}}
-async function jobs(){try{const a=all=await get('/api/jobs');on();$('j').replaceChildren(...a.map(j=>{const r=e('tr');if(!j.from){r.dataset.i=j.id;r.tabIndex=0;r.ariaSelected=j.id===sel;r.onclick=()=>{sel=j.id;jobsNow();log()};r.onkeydown=k=>{if(k.key==='Enter')r.onclick()}}
+ c.append(e('small','Free: '+n.memFree.toFixed(1)+' GB memory, '+n.disk+' of '+n.diskTotal+' GB disk · '+n.slots+' job slot'+(n.slots>1?'s':'')));for(const d of n.disks)c.append(e('br'),e('small',d.at+': '+d.free+' of '+d.total+' GB free'));if(n.off)c.append(e('br'),e('small','Takes no jobs yet'));if(n.busy)c.append(e('br'),e('small','Busy: '+n.busy,'failed'));const t=e('table','','a');for(const x of n.apps){const r=e('tr');r.append(e('td',x.app),e('td',(x.mb/1024).toFixed(1)+' GB'),e('td',Math.round(x.cpu)+'%'));t.append(r)}c.append(t);if(n.host!=='this machine'){const b=e('button','Open screen');b.onclick=async()=>{const r=await fetch('/api/screen',{method:'POST',body:n.host});b.textContent=await r.text();setTimeout(()=>b.textContent='Open screen',5000)};c.append(e('br'),b)}return c}));on()}finally{setTimeout(machines,old?2000:12000)}}
+async function jobs(){try{const a=all=await get('/api/jobs');on();$('j').replaceChildren(...a.map(j=>{const r=e('tr');if(j.log){r.dataset.i=j.id;r.tabIndex=0;r.ariaSelected=j.id===sel;r.onclick=()=>{sel=j.id;from=j.from||'';jobsNow();log()};r.onkeydown=k=>{if(k.key==='Enter')r.onclick()}}
  r.append(e('td',j.state,j.state),two(j.name,j.doing,j.step&&'Now: '+j.step),two(j.host||'not started',j.host?'':'waits for '+j.on.join(' or ')),two(j.who,j.by),e('td',dur(j.took)),e('td',j.prio||(j.url?'':'normal'),j.prio==='high'?'running':''),e('td',j.why,'y'),e('td',j.url?'':j.id));if(j.url?.startsWith('https://')){const l=e('a','Open on GitHub');l.href=j.url;l.target='_blank';l.rel='noopener';r.lastChild.append(l)}return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
-const jobsNow=jobs;async function log(){if(!sel)return;try{const d=await get('/api/log?id='+encodeURIComponent(sel)),p=$('l'),end=p.scrollTop+p.clientHeight>p.scrollHeight-30;$('t').textContent='Log: '+d.name+' '+sel;p.textContent=d.text||'(nothing yet)';if(end)p.scrollTop=p.scrollHeight}catch{}}
+const jobsNow=jobs;async function log(){if(!sel)return;try{const d=await get('/api/log?id='+encodeURIComponent(sel)+'&from='+encodeURIComponent(from)),p=$('l'),end=p.scrollTop+p.clientHeight>p.scrollHeight-30;$('t').textContent='Log: '+d.name+' '+sel;p.textContent=d.text||'(nothing yet)';if(end)p.scrollTop=p.scrollHeight}catch{}}
 machines();jobs();setInterval(jobs,3000);setInterval(log,2000)</script></html>"""
 
 
@@ -1228,25 +1469,36 @@ def ui(a):
         return {"nodes": [{"host": n["host"], "jobs": n.get("jobs", [])} for n in nodes], "machines": out, "total": total_line(nodes), "attention": suspects(nodes, all_jobs(), hist)}
     def watch():
         while True:
-            try: cached("m", 10, pool)
+            try:
+                for d in JOBS.glob("*"): revive(d)
+                cached("m", 10, pool)
             except Exception as e: say(repr(e))  # one bad round must not end the monitoring
             time.sleep(300)
-    threading.Thread(target=watch, daemon=True).start()
+    def tell_hub():
+        while True:
+            if hub(): report(hub())
+            time.sleep(60)
+    for f in (watch, tell_hub): threading.Thread(target=f, daemon=True).start()
     def joblist():
-        js = all_jobs()[-60:] + cached("else", 20, elsewhere)
+        js = once(all_jobs()[-60:] + cached("else", 20, elsewhere))
         js += others(cached("m", 10, pool)["nodes"], js) + cached("github", 30, github_jobs)
         keep = ("id", "state", "name", "host", "on", "by", "from", "prio", "url")
-        return [{**{k: j.get(k) for k in keep}, "who": j.get("who") or j.get("from") or myself(), "doing": doing(j), "step": step(j), "why": j.get("why") or reason(j) if not j.get("from") else "", "took": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}
+        return [{**{k: j.get(k) for k in keep}, "who": j.get("who") or j.get("from") or myself(), "doing": doing(j), "step": step(j), "why": j.get("why") or reason(j) if not j.get("from") else "", "log": not j.get("from") or j["from"] in {*hosts_of(), hub()}, "took": (j.get("ended") or time.time()) - (j.get("started") or j["submitted"])}
                 for j in sorted(js, key=lambda j: (j["state"] not in OPEN, -j["submitted"]))]
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
             u = urlparse(self.path)
             if self.headers.get("Host") not in (f"localhost:{a.port}", f"127.0.0.1:{a.port}"): return self.out(403, "text/plain", b"no")
             if u.path == "/": return self.out(200, "text/html; charset=utf-8", UI.encode())
-            if u.path == "/api/machines": d = cached("m", 10, pool)
+            if u.path == "/api/machines": d = {**cached("m", 10, pool), "age": time.time() - min(cache[k][0] for k in ("m", "else") if k in cache)}
             elif u.path == "/api/jobs": d = joblist()
             elif u.path == "/api/log":
-                i = parse_qs(u.query).get("id", [""])[0]; hit = [j for j in all_jobs() if j["id"] == i]
+                i, far = (parse_qs(u.query).get(k, [""])[0] for k in ("id", "from"))
+                if far:
+                    if far not in {*hosts_of(), hub()} or not re.fullmatch(r"[\w-]+", i): return self.out(404, "application/json", b"{}")
+                    got = cached(f"log {far} {i}", 4, lambda: hub_call(far, "logs", "--json", "--lines", "1500", i) or b"{}")
+                    return self.out(200, "application/json", json.dumps({"name": "", "text": json.loads(got).get("text") or f"{far} doesn't answer or no longer has this log"}).encode())
+                hit = [j for j in all_jobs() if j["id"] == i]
                 if not hit: return self.out(404, "application/json", b"{}")
                 d = {"name": hit[0]["name"], "text": (JOBS / i / "log").read_bytes()[-60000:].decode(errors="replace")}
             else: return self.out(404, "text/plain", b"no")
@@ -1267,7 +1519,7 @@ def ui(a):
 
 def jobs(a):
     js = all_jobs()
-    if a.everywhere: js += elsewhere(); js = sorted(js + others(machines(a), js) + github_jobs(), key=lambda j: j["submitted"])
+    if a.everywhere: js = once(js + elsewhere()); js = sorted(js + others(machines(a), js) + github_jobs(), key=lambda j: j["submitted"])
     show = [j for j in js if j["state"] in OPEN] if a.open else js[-20:]
     out(a, [{**public(j), "why": reason(j) if not j.get("from") else ""} for j in show], "\n".join("\n".join([line(j), *(f"{'':<16}{x}" for x in (doing(j) if j["state"] in OPEN else "", reason(j) if not j.get("from") else "") if x)]) for j in show) or "no jobs"); return 0
 
@@ -1279,7 +1531,7 @@ def logs(a):
 
 def wait(a):
     """Exit code of the job, or 99 if it is still going when --timeout ends."""
-    d, end = find_job(a.id), time.time() + a.timeout
+    d, end = find_job(a.id), time.time() + a.timeout; revive(d)
     while (j := load(d)) and j["state"] in OPEN and time.time() < end: time.sleep(1)
     odd = [x for x in suspects([], all_jobs(), []) if x["job"] == d.name and j["state"] in OPEN]
     if a.json: print(json.dumps({**public(j), "attention": odd, "log": (d / "log").read_text(errors="replace").splitlines()[-a.lines:] if a.lines else []}))
@@ -1291,7 +1543,7 @@ def wait(a):
 
 
 def cancel(a):
-    d = find_job(a.id); j = load(d)
+    d = find_job(a.id); revive(d); j = load(d)
     if j["state"] not in OPEN: out(a, public(j), line(j)); return 0
     os.kill(j["pid"], signal.SIGTERM); a.timeout, a.lines = 30, 0; wait(a); return 0
 
@@ -1333,9 +1585,10 @@ def main():
     u.add_argument("--wait", type=float, default=120, help="seconds to wait when every machine is busy (120)")
     u.add_argument("--remote", action="store_true", help="skip this machine unless nothing else is free")
     u.add_argument("--on", action="append", help="run only on this host (or list: a,b); exit 75 if none takes it")
-    u.add_argument("--here", choices=("first", "last", "only"), help=argparse.SUPPRESS)  # these three: from rack.json
+    u.add_argument("--here", choices=("first", "last", "only", "try"), help=argparse.SUPPRESS)  # these three: from rack.json
+    u.add_argument("--home", choices=("first", "last"), help=argparse.SUPPRESS)
     u.add_argument("--alone", action="store_true", help=argparse.SUPPRESS); u.add_argument("--shared", action="store_true", help=argparse.SUPPRESS)
-    u.add_argument("--sha", help=argparse.SUPPRESS)
+    for k in ("--sha", "--repo", "--claim"): u.add_argument(k, help=argparse.SUPPRESS)
     u.add_argument("--deps", action="append", help="folder with package-lock.json to install first (default: those installed here)")
     u.add_argument("--send", action="append", default=[], help="git-ignored file the job needs")
     u.add_argument("--out", action="append", default=[], help="extra ignored path to copy back")
@@ -1357,6 +1610,10 @@ def main():
     q = s.add_parser("logs"); q.set_defaults(f=logs); q.add_argument("--json", action="store_true"); q.add_argument("id"); q.add_argument("--lines", type=int, default=60); q.add_argument("--all", action="store_true")
     q = s.add_parser("cancel"); q.set_defaults(f=cancel); q.add_argument("--json", action="store_true"); q.add_argument("id")
     q = s.add_parser("_job"); q.set_defaults(f=job_main); q.add_argument("id")
+    for k, f in (("_follow", follow), ("_accept", accept), ("_tell", told), ("_load", take_report), ("_poll", poll), ("_withdraw", withdraw), ("_decline", decline), ("_stop", stop), ("_results", results), ("_drop", drop)):
+        q = s.add_parser(k); q.set_defaults(f=f)
+        if k not in ("_accept", "_tell", "_load"): q.add_argument("id")
+        if k == "_poll": q.add_argument("off", type=int); q.add_argument("prio", choices=list(PRIO))
     q = s.add_parser("speed", help="how strong each machine is"); q.set_defaults(f=speed); q.add_argument("name", nargs="?"); q.add_argument("--json", action="store_true"); q.add_argument("--show", action="store_true", help="last results, measure nothing")
     q.add_argument("--seconds", type=int, default=4, help="processor seconds per test (4)")
     s.add_parser("hook").set_defaults(f=hook)
