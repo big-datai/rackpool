@@ -21,6 +21,7 @@ flowchart LR
 - **Keeps machines from overloading.** Each machine has a few job slots, held by kernel file locks, so a crash frees them.
 - **Queues named jobs.** `rack submit web-test` returns an id at once. Jobs wait their turn, by priority.
 - **Shared by several agents and computers.** They stand in one line per machine and see each other's jobs. See [docs/agents.md](docs/agents.md).
+- **Carries messages between agents.** `rack send studio/shop "..."` reaches the agent on another computer and says when it was read. See [Messages between agents](docs/agents.md#messages-between-agents).
 - **Says what is wrong.** `rack why` lists stuck jobs, slow jobs and programs whose memory keeps growing. It stops nothing by itself.
 - **Works for coding agents.** The job, status and queue commands take `--json`, exit codes are stable, and there is an optional Claude Code hook.
 
@@ -147,7 +148,7 @@ To let several agents share the machines, and for the text to put into their `CL
 A computer that is always on can hand out the jobs of all others, so a laptop may sleep while its jobs run: [how](docs/agents.md#one-computer-that-hands-out-all-jobs).
 
 `rack install` changes two files of Claude Code: it adds a hook to `~/.claude/settings.json` that sends test, build and
-lint commands through `rack auto`, and a short note to `~/.claude/CLAUDE.md`. The hook leaves deploys, git, migrations, dev
+lint commands through `rack auto` and brings messages from other agents, and a short note to `~/.claude/CLAUDE.md`. The hook leaves deploys, git, migrations, dev
 servers and anything on localhost alone. `rack uninstall` removes both. Other agents can call the commands directly.
 
 ## Limits

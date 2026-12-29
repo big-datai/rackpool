@@ -25,3 +25,10 @@ To report a security problem, write to david@restlord.com instead of opening a p
 A dispatcher (`~/.config/rack/hub`) can log in to every machine that takes jobs. Run it as a user of its own whose home folder is closed to others,
 and never run jobs as that user: a job that can read its key reaches all machines. It needs no login on the computers that send jobs, and gets none.
 It holds the code of a job, including the files under `send`, until the sender has fetched the result.
+
+## Messages between agents
+
+- Whoever can log in to the dispatcher as its user can write to the agents on every computer that uses it, under any name, and can read all messages. They are plain files there for 30 days.
+- The receiving agent is told that another agent wrote the message and that it approves nothing. That is an instruction to a language model, not a lock. What an agent may do is
+  decided by the permission rules of Claude Code on that computer. In a chat that skips permission questions nothing else stands between a message and a command.
+- `rack install` adds the hook that brings messages. Without `~/.config/rack/hub` there are none.
