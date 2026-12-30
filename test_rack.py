@@ -717,6 +717,15 @@ class Rack(unittest.TestCase):
         self.plain_jobs(p, on=["a"], send=["tools/cut.sh", "tools/model", "takes/$KEY.txt", "$SRC"])
         for _ in "12": self.assertEqual(self.plain_finish(p, self.job_in(p, "submit", "video", "KEY=one", f"SRC={self.clip}").stdout.strip()).returncode, 0)
         self.assertFalse(self.left_on("a", "ONLY-MINE")); self.assertTrue(self.left_on("a", "M" * 300000))
+    def test_full_machine_keeps_no_video(self):
+        import fcntl
+        p = self.plain(); d = self.farm / "a/.rack/slots"; d.mkdir(parents=True); src = pathlib.Path(RACK).read_text(); ask = "return subprocess.run([*SSH, host, remote(FREE, n)]"; self.assertIn(ask, src)
+        self.exe(self.d / "rack-late", src.replace(ask, "return False and subprocess.run([*SSH, host, remote(FREE, n)]"))  # it fills up while the video is on its way
+        held = [open(d / str(i), "a") for i in range(200)]; [fcntl.flock(f, fcntl.LOCK_EX) for f in held]
+        for rack, sent in ((RACK, False), (self.d / "rack-late", True)):
+            r = subprocess.run([sys.executable, rack, "--min-idle", "0", "--mem", "0.1", "--disk", "0", "auto", "--on", "a", "--busy", "101", "--wait", "2", "--send", str(self.clip), "--send", "tools", "--", "true"], cwd=p, env=self.env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 75, r.stderr); self.assertIn("full right now", r.stderr); self.assertFalse(self.left_on("a", "VIDEO-ONE")); self.assertEqual(bool(list((self.farm / "a/.rack/repos").glob("*"))), sent); self.assertEqual(list((self.farm / "a/.rack/repos").glob("*/coming.*")), [])
+        [f.close() for f in held]
     def test_plain_job_through_the_dispatcher(self):
         p = self.plain(); (self.farm / "hub/.local/bin").mkdir(parents=True); (self.d / "hub").write_text("hub\n"); self.exe(self.farm / "hub/.local/bin/rack", pathlib.Path(RACK).read_text()); self.plain_jobs(p, on=["a"])
         for k in "12":

@@ -582,6 +582,22 @@ case $2 in plain-*) git -C "$b" for-each-ref --format='%(committerdate:unix) %(r
 """
 
 
+def forget(host, id_, repo, sha): subprocess.run([*SSH, host, remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True)
+
+
+# Is a slot free right now? Asked before big files travel, so that a full machine doesn't get them for nothing.
+FREE = r"""
+mkdir -p "$HOME/.rack/slots"; i=0
+while [ "$i" -lt "$1" ]; do
+  exec 9>>"$HOME/.rack/slots/$i"; perl -e 'use Fcntl ":flock"; open(F,">&=9") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)' && exit 0
+  i=$((i + 1))
+done; exit 213
+"""
+
+
+def full(host, n): return subprocess.run([*SSH, host, remote(FREE, n)], stdin=subprocess.DEVNULL, capture_output=True).returncode == BUSY
+
+
 def carries(sha): return subprocess.run(["git", "cat-file", "-e", f"{sha}:.rack-in"], capture_output=True).returncode == 0
 
 
@@ -924,7 +940,7 @@ def fetch_back(host, repo, sha, id_, top, tree=True, box=None):
     if repo.startswith("plain-"):
         p = subprocess.Popen([*SSH, host, remote('o=$HOME/.rack/out/$1.tar; if [ -f "$o" ]; then cat "$o"; else head -c 10240 /dev/zero; fi', id_)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         ok = unpack(p.stdout, top, id_, box); p.stdout.close(); got = p.wait() == 0
-        if got: subprocess.run([*SSH, host, remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True)
+        if got: forget(host, id_, repo, sha)
         else: say(f"could not fetch the results from {host}")
         return ok and got
     env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
@@ -977,15 +993,17 @@ def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
         p.stdin.close()
         try: p.wait(5)
         except subprocess.TimeoutExpired: p.kill()
-        if files or carries(sha): subprocess.run([*SSH, n["host"], remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True)
+        if files or carries(sha): forget(n["host"], id_, repo, sha)
         return 130
     for t in ts: t.join(5)
     if rc == SETUP_FAILED: setup_failed[n["host"]] = 1
-    if rc in (BUSY, SETUP_FAILED) or not ws[0]: return None
+    if rc in (BUSY, SETUP_FAILED) or not ws[0]:
+        if files or carries(sha): forget(n["host"], id_, repo, sha)   # it has the files but not the job
+        return None
     if rc == 255 and a.rerun and sum(lost.values()) < 2: lost[n["host"]] = lost.get(n["host"], 0) + 1; return None
     if rc == 255: say(f"lost {n['host']} mid-job; not rerun automatically"); return rc
     if rc == 127 and not a.on:
-        no_program[n["host"]] = 1; subprocess.run([*SSH, n["host"], remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True); return None
+        no_program[n["host"]] = 1; forget(n["host"], id_, repo, sha); return None
     ok = fetch_back(n["host"], repo, sha, id_, top, tree=not a.only_out, box=a.box)
     if rc: say(f"failed on {n['host']} (exit {rc}). If it looks machine-specific (.env, local services), retry with RACK=off")
     return rc if ok else (rc or 74)
@@ -1090,8 +1108,9 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
                 sha = a.sha or pack(a, top); repo = a.repo or repo_name(top, a.files); there = swapped(cmd, top, a.send, a.files)
                 sub, deps = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top)), [] if a.no_deps or a.files else a.deps or dep_dirs(top)
             if not our_turn(seen[n["host"]] if n["host"] in seen else ticket(n["host"], "look", t), t): continue
+            if (repo.startswith("plain-") or carries(sha)) and full(n["host"], slots(n, a)): say(f"{n['host']} is full right now"); continue
             if not ship(n["host"], repo, sha): skip.add(n["host"]); say(f"could not send code to {n['host']}"); continue
-            if not begin(n["host"]): return NONE_FREE  # its owner has just taken it home
+            if not begin(n["host"]): forget(n["host"], "none", repo, sha) if repo.startswith("plain-") or carries(sha) else None; return NONE_FREE  # its owner has just taken it home
             say(f"running on {n['host']}")
             was = dict(lost); rc = run_remote(n, a, repo, sha, there, top, sub, deps, t, leave)
             if rc is not None: return record(n["host"], start, rc, cmd, asked)
