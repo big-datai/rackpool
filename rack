@@ -652,7 +652,7 @@ def looks(top, outs):
     return got
 
 
-def plain_name(top): return f"plain-{hashlib.sha256(f'{socket.gethostname()} {os.path.realpath(top)}'.encode()).hexdigest()[:12]}.git"
+def plain_name(top): return "plain-" + hashlib.sha256((socket.gethostname() + " " + os.path.realpath(top)).encode()).hexdigest()[:12] + ".git"
 
 
 def aim(box, top, files):
