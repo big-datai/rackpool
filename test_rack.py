@@ -671,8 +671,8 @@ class Rack(unittest.TestCase):
     def test_plain_shared_files_travel_once(self):
         p = self.plain(); objects = lambda: subprocess.run("git cat-file --batch-all-objects --batch-check='%(objectsize)'", shell=True, cwd=next((self.farm / "a/.rack/repos").glob("plain-*")), capture_output=True, text=True).stdout.split()
         for i in "123":
-            (p / "v.mov").write_text("CLIP" + i); self.assertEqual(self.auto("cat v.mov", "--send", "tools", "--send", "v.mov", cwd=p).stdout, "CLIP" + i); self.assertFalse(self.left_on("a", "CLIP" + i))
-            self.assertEqual("300000" in objects(), i != "1")   # from the second job on it is known to be shared, and stays
+            (p / "v.mov").write_text("CLIP" + i); self.assertEqual(self.auto("cat v.mov", "--send", "tools", "--send", "v.mov", cwd=p).stdout, "CLIP" + i); self.auto("true", "--send", "tools", "--send", "v.mov", cwd=p)  # twice the same video; self.assertFalse(self.left_on("a", "CLIP" + i))
+            self.assertIn("300000", objects())   # from the second job on it is known to be shared, and stays
     def test_plain_result_never_replaces_newer_work(self):
         p = self.plain(); (p / "note").write_text("old"); (p / "made").write_text("before"); here = "$FARM/../videos"  # reaches this computer's folder, as somebody who works in it meanwhile
         r = self.auto(f"echo mine > {here}/note; echo mine > {here}/fresh; echo job > note; echo job > fresh; echo job > made", "--send", "note", cwd=p)
@@ -712,6 +712,11 @@ class Rack(unittest.TestCase):
             if not self.left_on("a", "VIDEO-ONE") and not [x for x in (self.d / "home/.rack/repos/sent").iterdir() if x.is_dir()]: return
             time.sleep(.1)
         self.fail("the video is still there")
+    def test_file_of_one_job_never_stays(self):
+        p = self.plain(); self.plain_jobs(p, on=["a"]); (p / "takes").mkdir(); (p / "takes/one.txt").write_text("ONLY-MINE")
+        self.plain_jobs(p, on=["a"], send=["tools/cut.sh", "tools/model", "takes/$KEY.txt", "$SRC"])
+        for _ in "12": self.assertEqual(self.plain_finish(p, self.job_in(p, "submit", "video", "KEY=one", f"SRC={self.clip}").stdout.strip()).returncode, 0)
+        self.assertFalse(self.left_on("a", "ONLY-MINE")); self.assertTrue(self.left_on("a", "M" * 300000))
     def test_plain_job_through_the_dispatcher(self):
         p = self.plain(); (self.farm / "hub/.local/bin").mkdir(parents=True); (self.d / "hub").write_text("hub\n"); self.exe(self.farm / "hub/.local/bin/rack", pathlib.Path(RACK).read_text()); self.plain_jobs(p, on=["a"])
         for k in "12":

@@ -570,6 +570,7 @@ SENT = pathlib.Path.home() / ".rack/repos/sent"
 SECRET = ("*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.mobileprovision", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".env", ".env.*", ".netrc", ".npmrc", ".pypirc",
           ".ssh", ".aws", ".gnupg", ".gcloud", "credentials*.json", "service-account*.json", "application_default_credentials.json")
 JUNK = (".git", ".DS_Store", "node_modules", "__pycache__", ".rack-*.part", "rack-results-*")
+MEDIA = re.compile(r"\.(mov|mp4|m4v|mkv|avi|webm|heic|heif|jpe?g|png|gif|tiff?|dng|raw|wav|aiff?|mp3|m4a|aac|flac|pdf)$", re.I)  # somebody's own recordings and papers never stay on another machine
 OURS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 FORGET = r"""
 b=$HOME/.rack/repos/$2; rm -f "$HOME/.rack/out/$1.tar"; git -C "$b" update-ref -d "refs/rack/out/$1"
@@ -665,8 +666,8 @@ def aim(box, top, files):
 def outside(): return {k: v for k, v in os.environ.items() if k not in OURS}
 
 
-def wrap_up(top, send, outs, files):
-    """Snapshot of files that git doesn't have: (commit, its folder). files: the folder is no repo, so only what `send` names goes."""
+def wrap_up(top, send, outs, files, own=()):
+    """Snapshot of files that git doesn't have: (commit, its folder). files: the folder is no repo, so only what `send` names goes. own: paths that belong to this job alone."""
     SENT.mkdir(parents=True, exist_ok=True)
     for old in SENT.iterdir():
         if old.is_dir() and time.time() - old.stat().st_mtime > 7 * 86400: shutil.rmtree(old, ignore_errors=True)
@@ -679,7 +680,7 @@ def wrap_up(top, send, outs, files):
     rows = stage(what); last = SENT / (plain_name(top) + ".last")
     try: before = set(last.read_text().split("\0"))
     except OSError: before = set()
-    both = [r for t, r in rows.items() if r in before and not t.startswith(".rack-in/")]; last.write_text("\0".join(rows.values())); os.chmod(last, 0o600)
+    both = [r for t, r in rows.items() if r in before and not t.startswith(".rack-in/") and not MEDIA.search(t) and not any(under(os.path.join(top, t), o) for o in own)]; last.write_text("\0".join(rows.values())); os.chmod(last, 0o600)
     def commit(rows, day, *more):
         env = {**os.environ, "GIT_INDEX_FILE": str(box / "rack-index"), **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "rack"), ("EMAIL", "rack@local"), ("DATE", day))}}
         def g(*c, **k): return subprocess.run(["git", *c], env=env, check=True, capture_output=True, text=True, **k).stdout.strip()
@@ -1023,7 +1024,7 @@ def auto(a):
 
 def pack(a, top):
     """The commit for this job, in a folder of its own when git doesn't have all its files."""
-    if a.files or any(under(p, top) is None for p in a.send): sha, a.box = wrap_up(top, a.send, a.out, a.files); return sha
+    if a.files or any(under(p, top) is None for p in a.send): sha, a.box = wrap_up(top, a.send, a.out, a.files, getattr(a, "own", ())); return sha
     return snapshot(top, a.send)
 
 
@@ -1471,13 +1472,14 @@ def submit(a):
             if k not in r.get("params", []): return m[0]
             return given[k] if given.get(k) else sys.exit(f"rack: '{a.name}' needs {k}=value")
         return re.sub(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", value, x)
+    own = [os.path.join(top, fill(x)) for x in r.get("send", []) if fill(x) != x]
     r["send"], r["out"] = [y for x in map(fill, r.get("send", [])) for y in ([x] if not files or os.path.exists(os.path.join(top, x)) else sorted(os.path.relpath(z, top) for z in glob.glob(os.path.join(glob.escape(top), x))) or [x])], \
         [x + "/" if files and os.path.isdir(os.path.join(top, x)) and not x.endswith("/") else x for x in map(fill, r.get("out", []))]
     if bad := [x for x in r["out"] if files and under(os.path.join(top, x), top) is None]: sys.exit(f"rack: 'out' must be inside {top}: {bad[0]}")
     if files and r.get("here") is not True and not r["send"]: sys.exit(f"rack: {top} is no git repo, so '{a.name}' needs 'send' in rack.json: the files and folders that it uses")
     missing = [p for p in r.get("send", []) if not os.path.exists(os.path.join(top, p))]
     if missing: sys.exit(f"rack: missing here, needed by the job: {', '.join(missing)}")
-    given_ = argparse.Namespace(files=files, send=[os.path.join(top, p) for p in r["send"]], out=r["out"], box=None)
+    given_ = argparse.Namespace(files=files, send=[os.path.join(top, p) for p in r["send"]], out=r["out"], box=None, own=own)
     sha = pack(given_, top) if r["send"] or not files else None; tree = git("rev-parse", sha + "^{tree}") if sha else hashlib.sha256(os.urandom(9)).hexdigest(); box = given_.box
     same = [j for j in all_jobs() if j["state"] in OPEN and (j["name"], j["tree"], j["sets"]) == (a.name, tree, sets)]
     if same and a.priority and PRIO[a.priority] > PRIO.get(same[0].get("prio"), 1): store(JOBS / same[0]["id"], prio=a.priority)

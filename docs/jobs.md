@@ -68,7 +68,7 @@ flowchart LR
 - **Paths.** Full paths of the folder and of sent files in the command are changed to those on the other machine. Inside a script use relative paths or `$RACK_TOP`, the job's folder on whatever machine it runs. rack does not look into scripts.
 - **Programs** such as ffmpeg must be on the other machine. If a command is not found there, `rack auto` tries the next machine; a named job fails.
 - **Nothing is overwritten that is newer.** A file that changed on your computer after the job was sent stays, and the job's version goes into `rack-results-<id>` beside it. The exit code is then 74.
-- **Nothing stays.** When the job ends, its files are deleted on the other machine and on the dispatcher. Files that two jobs in a row sent, such as fonts, stay there so that they travel once.
+- **Nothing stays.** When the job ends, its files are deleted on the other machine and on the dispatcher. Files that two jobs in a row sent, such as scripts and fonts, stay there so that they travel once. Videos, photos, sound and PDFs never stay, nor does anything that `send` names with a `$NAME`.
 - **Passwords and keys** (`.env`, `*.pem`, `*.key`, `*.p8`, `id_rsa` and the like) inside a folder that you send are left out, and rack says so. A file that you name itself is always sent.
 - **A folder inside a git repo** that should work like this gets `"git": false` at the top of its own `rack.json`, or `--folder .` with `rack auto`.
 - Empty folders don't travel. Those named in `out` are made on the other machine.
