@@ -107,6 +107,9 @@ All settings are in [docs/jobs.md](docs/jobs.md).
 
 `rack ui` serves machines, jobs and logs at http://localhost:8790, on your computer only.
 
+**Who does the jobs** shows how many jobs each machine did in the last seven days, how long they ran and waited, and how many run right now.
+It adds up what every computer in the pool started, so you see whether one machine does all the work.
+
 ![The live page: four machines with CPU, memory and disk, a warning that an urgent job waits behind a less urgent one, and a list of jobs](docs/live-page.png)
 
 *Example data.*

@@ -866,5 +866,33 @@ class Rack(unittest.TestCase):
         c = http.client.HTTPConnection("127.0.0.1", 18793); c.request("GET", "/api/mail", headers={"Host": "localhost:18793"}); m = json.loads(c.getresponse().read())
         self.assertEqual([(x["text"], x["state"], x["to_name"]) for x in m], [("<b>hi</b>", "sent", "Bea, Mac studio")]); p.stdout.close()
 
+    # --- who does the jobs ----------------------------------------------------------------
+    def page(self, port, script=RACK, **e):
+        """The live page's answers, asked as a browser does."""
+        import http.client
+        p = subprocess.Popen([sys.executable, script, "ui", "--port", str(port)], env={**self.env, **e}, stdout=subprocess.PIPE); self.addCleanup(p.stdout.close); self.addCleanup(p.wait); self.addCleanup(p.kill); p.stdout.readline()
+        def get(path):
+            c = http.client.HTTPConnection("127.0.0.1", port); c.request("GET", path, headers={"Host": f"localhost:{port}"}); return json.loads(c.getresponse().read())
+        return get
+    def test_page_counts_the_jobs_of_every_machine(self):
+        self.hosts("a", "b"); day = lambda d: time.strftime("%m-%d %H:%M:%S", time.localtime(time.time() - d * 86400)); self.assertEqual(self.rack("auto", "--on", "a", "--no-deps", "--", "true").returncode, 0)
+        log = self.d / "home/.rack/log.tsv"; self.assertRegex(log.read_text(), r"\twaited \d+s\n$")
+        old = [f"{day(9)}\ta\t500s\texit 0\tx\tbefore the week", f"{day(2)}\ta\t100s\texit 0\tx\tno wait known", f"{day(1)}\there (all busy)\t50s\texit 1\tx\tc\twaited 30s", "broken line", f"{day(1)}\tgone\t10s\texit 0\tx\tc\twaited 10s"]
+        log.write_text("\n".join(old) + "\n" + log.read_text()); d = self.page(18794)("/api/shares"); m = {x["host"]: x for x in d["machines"]}
+        self.assertEqual({k: x["jobs"] for k, x in m.items()}, {"this machine": 1, "a": 2, "b": 0, "gone": 1}); self.assertEqual(d["jobs"], 4); self.assertEqual((m["this machine"]["ran"], m["this machine"]["waited"], m["b"]["each"]), (50, 30, None))
+        self.assertTrue(100 <= m["a"]["ran"] < 160); self.assertTrue(2 / 7 <= m["a"]["perDay"] <= 2 / 6)   # over the whole week, also the days without a job
+    def test_page_counts_from_the_first_job(self):
+        self.hosts("a"); log = self.d / "home/.rack/log.tsv"; log.parent.mkdir(parents=True, exist_ok=True); at = time.localtime(time.time() - 2 * 86400)
+        log.write_text(f"{time.strftime('%m-%d %H:%M:%S', at)}\ta\t5s\texit 0\tx\tc\n" * 6); d = self.page(18795)("/api/shares"); a = next(x for x in d["machines"] if x["host"] == "a")
+        self.assertEqual(d["since"], time.strftime("%Y-%m-%d", at)); self.assertAlmostEqual(a["perDay"], 3, 1)
+    def test_page_adds_up_what_other_computers_sent(self):
+        """The second computer calls itself `here`, the dispatcher knows it as `studio`, and its count arrives twice: it is one machine, counted once."""
+        self.two(); now = time.strftime("%m-%d %H:%M:%S"); k = lambda p, *hosts: (p.mkdir(parents=True, exist_ok=True), (p / "log.tsv").write_text("".join(f"{now}\t{h}\t60s\texit 0\tx\tc\twaited 0s\n" for h in hosts)))
+        k(self.d / "second/.rack", "here", "here", "a"); k(self.farm / "hub/.rack", "studio", "a", "a"); (self.farm / "hub/.rack/names.json").write_text(json.dumps({"studio": "Macstudio"})); k(self.d / "home/.rack", "here")
+        r = subprocess.run([sys.executable, "-c", f"import importlib.machinery as m, importlib.util as u; l = m.SourceFileLoader('r', {str(self.d / 'rack-Macstudio')!r}); x = u.module_from_spec(u.spec_from_loader('r', l)); l.exec_module(x); x.report('hub')"], env={**self.env, "HOME": str(self.d / "second")}, capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stderr)
+        code = f"import importlib.machinery as m, importlib.util as u, json; l = m.SourceFileLoader('r', {str(self.d / 'rack-Laptop')!r}); x = u.module_from_spec(u.spec_from_loader('r', l)); l.exec_module(x); print(json.dumps(x.shares([{{'host': 'this machine', 'node': 'Laptop'}}, {{'host': 'Bea', 'node': 'Macstudio'}}])))"
+        r = subprocess.run([sys.executable, "-c", code], env={**self.env, "HOME": str(self.d / "home")}, capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({x["host"]: x["jobs"] for x in json.loads(r.stdout)["machines"] if x["jobs"]}, {"this machine": 1, "Bea": 3, "a": 3})
+
 if __name__ == "__main__":
     unittest.main()

@@ -608,14 +608,64 @@ LOG = pathlib.Path.home() / ".rack/log.tsv"
 def masked(cmd): return re.sub(r"\b([A-Za-z_]\w*)=\S+", r"\1=...", cmd).replace("\n", " ").replace("\t", " ")
 
 
-def record(host, start, rc, cmd):
+def record(host, start, rc, cmd, asked=None):
+    """One line per finished job. `asked`: when somebody wanted it, so that we know how long it waited."""
     try:
         LOG.parent.mkdir(exist_ok=True)
         shown = masked(cmd)[:160]
         with open(os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
-            f.write(f"{time.strftime('%m-%d %H:%M:%S')}\t{host}\t{time.time() - start:.0f}s\texit {rc}\t{os.path.basename(os.getcwd())}\t{shown}\n")
+            f.write(f"{time.strftime('%m-%d %H:%M:%S')}\t{host}\t{time.time() - start:.0f}s\texit {rc}\t{os.path.basename(os.getcwd())}\t{shown}\twaited {max(0, start - (asked or start)):.0f}s\n")
     except OSError: pass
     return rc
+
+
+KEPT = 7  # days that the page counts
+NAMES = pathlib.Path.home() / ".rack/names.json"  # machine name -> the computer's own name: two computers may call one machine differently
+
+
+def tally():
+    """The jobs that were started from here, per day and machine: [how many, seconds they ran, seconds they waited, how many of them told us their wait]."""
+    out, since, now = {}, None, time.time()
+    try:
+        with open(LOG, "rb") as f: f.seek(max(0, os.path.getsize(LOG) - 4_000_000)); lines = f.read().decode(errors="replace").splitlines()
+    except OSError: lines = []
+    for l in lines:
+        f = l.split("\t")
+        try:  # the log has no year
+            y = time.localtime().tm_year; at = next(t for t in (time.mktime(time.strptime(f"{x} {f[0]}", "%Y %m-%d %H:%M:%S")) for x in (y, y - 1)) if t < now + 86400); ran = int(f[2][:-1])
+        except (ValueError, IndexError, StopIteration): continue
+        since = since or at
+        if now - at > (KEPT + 1) * 86400: continue
+        m = out.setdefault(time.strftime("%Y-%m-%d", time.localtime(at)), {}).setdefault("here" if f[1] in ("here", "here (all busy)") else f[1], [0, 0, 0, 0]); m[0] += 1; m[1] += ran
+        if w := re.fullmatch(r"waited (\d+)s", f[-1]): m[2] += int(w[1]); m[3] += 1
+    try: names = json.loads(NAMES.read_text())
+    except (OSError, ValueError): names = {}
+    return {**me(), "id": f"{me()['from']} {os.getuid()}", "at": now, "since": since, "days": out, "names": names}
+
+
+def tallies():
+    """This computer's count and those that others told us with their load."""
+    return [tally(), *(n["done"] for n in reported((KEPT + 1) * 86400) if isinstance(n.get("done"), dict))]
+
+
+def shares(nodes):
+    """Who did how much of all jobs in the last days, for every machine, also one that did nothing."""
+    hosts = [*hosts_of(), *[h for h in [hub()] if h and h not in hosts_of()]]; got = tallies(); now = time.time()
+    with cf.ThreadPoolExecutor(len(hosts) or 1) as ex:
+        for x in ex.map(lambda h: hub_call(h, "_done", timeout=15), hosts):
+            try: got += json.loads(x or b"[]")
+            except ValueError: continue
+    newest = {t["id"]: t for t in sorted(got, key=lambda t: t["at"])}.values()  # one computer's count reaches us on several ways
+    first = time.strftime("%Y-%m-%d", time.localtime(now - (KEPT - 1) * 86400)); at_home = {n["node"]: n["host"] for n in reversed(nodes) if n.get("node")}
+    names = {k: v for t in newest for k, v in t["names"].items()}; rows = {n["host"]: [0, 0, 0, 0] for n in nodes}
+    for t in newest:
+        for day, did in t["days"].items():
+            for h, v in did.items() if day >= first else []:
+                h = at_home.get(t["from"]) or t["host"] if h == "here" else h if h in rows else at_home.get(names.get(h)) or new_name(h)
+                rows[h] = [x + y for x, y in zip(rows.get(h, [0] * 4), v)]
+    since = max([time.mktime(time.strptime(first, "%Y-%m-%d")), *([min(s)] if (s := [t["since"] for t in newest if t["since"]]) else [now])]); days = max(1, (now - since) / 86400)
+    return {"since": time.strftime("%Y-%m-%d", time.localtime(since)), "jobs": sum(v[0] for v in rows.values()),
+            "machines": [{"host": h, "jobs": n, "perDay": n / days, "ran": ran, "each": ran / n if n else None, "waited": waited / known if known else None} for h, (n, ran, waited, known) in rows.items()]}
 
 
 def log(a):
@@ -765,6 +815,7 @@ def auto(a):
 
 def auto_loop(a, cmd, top, shippable, t, lined, leave):
     broken = {}; passed = 0; sha, deadline, skip, told, begun, cleaned = None, time.time() + a.wait, set(), False, False, set()
+    asked = (load(pathlib.Path(os.environ["RACK_JOB"])) or {}).get("submitted") if os.environ.get("RACK_JOB") else time.time()
     mac = not a.on and MAC_ONLY.search(cmd); hold = time.time() + min(a.wait, PATIENCE)
     first = set() if mac or not shippable or a.here in ("only", "try") else wanted_first() & set(a.on or hosts_of())
     if a.on and first == set(a.on) and not a.here and not a.home: first = set()   # nobody else may take it anyway
@@ -776,7 +827,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
         def here(note=None):
             lock = local_slot(me, a)
             if not lock: return None
-            with lock: return record("here", start, run_local(cmd), cmd)
+            with lock: return record("here", start, run_local(cmd), cmd, asked)
         def at_home(most):
             """A named job on this computer, in one line with what others send here. None when it can't start now."""
             no = by_hand(me) or a.here != "only" and ("error" in me or max(used(me)) >= most)
@@ -792,7 +843,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
                     return None  # the dispatcher found a machine at this very moment, or doesn't answer
                 leave(); job_state(state="running", host=HERE, started=time.time())
                 if a.sha: job_state(tree=git("rev-parse", snapshot(top, a.send) + "^{tree}"))  # it runs in your folder, which may have changed while it waited
-                try: return record("here", start, run_local(cmd), cmd)
+                try: return record("here", start, run_local(cmd), cmd, asked)
                 finally:
                     if alone: alone.close()
         if not ahead and a.here in ("first", "only", "try") and (rc := at_home(a.near)) is not None: return rc
@@ -830,7 +881,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             if not begin(n["host"]): return NONE_FREE  # its owner has just taken it home
             say(f"running on {n['host']}")
             rc = run_remote(n, a, repo, sha, cmd, top, sub, deps, t, leave)
-            if rc is not None: return record(n["host"], start, rc, cmd)
+            if rc is not None: return record(n["host"], start, rc, cmd, asked)
             if no_program.pop(n["host"], 0): skip.add(n["host"]); say(f"a program that this command needs is missing on {n['host']}; trying elsewhere"); continue
             failed = setup_failed.pop(n["host"], 0); broken[n["host"]] = broken.get(n["host"], 0) + failed
             say(f"{n['host']} could not take the job" if failed else f"{n['host']} is full right now"); job_state(state="queued", host=None, started=None)
@@ -853,7 +904,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
             time.sleep(min(8, max(0, deadline - time.time()))); continue
         if not shippable or time.time() >= deadline:
             say(f"{why}, and no other machine is free; running here anyway")
-            return record("here (all busy)", start, run_local(cmd), cmd)
+            return record("here (all busy)", start, run_local(cmd), cmd, asked)
         if not told: say(f"{why}, and no other machine is free; waiting up to {a.wait:g}s"); told = True
         time.sleep(min(8, max(0, deadline - time.time())))
 
@@ -1456,7 +1507,7 @@ def put_in_chats():
 def report(h):
     """How busy this computer is, for the dispatcher, which can't look for itself."""
     n = probe_local()
-    if "error" not in n: hub_call(h, "_load", data=json.dumps({**n, **me()}).encode(), timeout=20)
+    if "error" not in n: hub_call(h, "_load", data=json.dumps({**n, **me(), "done": tally()}).encode(), timeout=20)
 
 
 def take_report(a):
@@ -1778,13 +1829,16 @@ td.y{white-space:normal;min-width:170px;overflow-wrap:anywhere}td b{font-weight:
 .passed{color:light-dark(#176b3a,#7fd6a2)}.failed,.lost{color:light-dark(#b3261e,#ff9d94)}.running{color:light-dark(#0b57a4,#8fc1ff)}
 #s{display:grid;gap:8px}#s .c{border-left:3px solid light-dark(#b26a00,#e8a33d)}.a{margin-top:8px;font-size:13px}.a td{padding:3px 0 3px 8px;text-align:right}.a td:first-child{padding-left:0;text-align:left;width:100%;white-space:normal;overflow-wrap:anywhere}
 button{font:inherit;font-size:13px;margin-top:8px;padding:6px 12px;border:1px solid var(--b);border-radius:6px;background:none;color:inherit;cursor:pointer}
+#h{display:flex;flex-wrap:wrap;gap:8px 28px;align-items:center;padding:12px}#h>small{flex-basis:100%;order:-1;font-size:15px}#h small b{color:light-dark(#19201c,#e8ecea)}#h table{flex:1 1 440px;width:auto}#h figure{margin:0;text-align:center;font-weight:500}#h svg{display:block;width:210px;fill:currentColor;font-size:11px;font-weight:400}#h path{stroke:var(--p);stroke-width:2}#h td:not(:first-child),#h th:not(:first-child){text-align:right}
+#h i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:8px;background:var(--k)}.k0{--k:light-dark(#257de0,#338ced)}.k1{--k:light-dark(#f47230,#e76624)}.k2{--k:light-dark(#00b894,#00a888)}.k3{--k:light-dark(#f2a600,#d28e05)}.k4{--k:light-dark(#ee7fac,#e24d8b)}.k5{--k:light-dark(#008a17,#0aac23)}.k6{--k:light-dark(#6a4ce2,#9887ef)}.k7{--k:var(--d)}#h path{fill:var(--k)}
 pre{margin:0;padding:12px;max-height:440px;overflow:auto;font:12.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style>
-<h1>Build pool</h1><p id=all></p><div id=m><small>Asking the machines…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job, and what it does<th>Runs on<th>Asked by<th>Time<th>Priority<th>Why it failed<th>ID</thead><tbody id=j></tbody></table></div>
+<h1>Build pool</h1><p id=all></p><div id=m><small>Asking the machines…</small></div><h2>Who does the jobs</h2><div class=w id=h><small>Counting…</small></div><h2>Needs attention</h2><div id=s><small>Checking…</small></div><h2>Jobs</h2><div class=w><table><thead><tr><th>State<th>Job, and what it does<th>Runs on<th>Asked by<th>Time<th>Priority<th>Why it failed<th>ID</thead><tbody id=j></tbody></table></div>
 <h2 id=t>Log</h2><div class=w><pre id=l>Pick a job to see its log.</pre></div>
 <h2>Messages between agents</h2><div class=w><table><thead><tr><th>State<th>From<th>To<th>Message<th>Sent</thead><tbody id=p></tbody></table></div><script>
 const $=i=>document.getElementById(i),e=(t,x,c)=>Object.assign(document.createElement(t),{textContent:x??'',className:c||''});let sel=null,from='',all=[];
 const two=(x,...more)=>{const c=e('td','','y');c.append(e('b',x));for(const m of more)if(m)c.append(e('br'),e('small',m));return c},
- on=()=>{for(const d of document.querySelectorAll('[data-h]'))d.replaceChildren(...all.filter(j=>j.state==='running'&&j.host===d.dataset.h).map(j=>{const p=e('p');p.append(e('span','Runs '+j.name,'running'),e('br'),e('small','for '+j.who+', '+j.by));return p}))};
+ live=h=>all.filter(j=>j.state==='running'&&!j.url&&(!h||j.host===h)).length,
+ on=()=>{for(const c of document.querySelectorAll('[data-n]')){const n=live(c.dataset.n);c.textContent=n||'–';c.className=n?'running':''}if($('n'))$('n').textContent=live();for(const d of document.querySelectorAll('[data-h]'))d.replaceChildren(...all.filter(j=>j.state==='running'&&j.host===d.dataset.h).map(j=>{const p=e('p');p.append(e('span','Runs '+j.name,'running'),e('br'),e('small','for '+j.who+', '+j.by));return p}))};
 const get=async u=>(await fetch(u)).json(),dur=s=>Math.floor(s/60)+'m '+String(Math.floor(s%60)).padStart(2,'0')+'s';
 async function machines(){let old=false;try{const d=await get('/api/machines'),a=d.machines;old=d.age>60;$('all').textContent=(old?'Asking the machines again. Until they answer you see how it was '+Math.round(d.age/60)+' min ago. ':'')+d.total;$('s').replaceChildren(...(d.attention.length?d.attention.map(x=>{const c=e('div','','c');c.append(e('b',x.host+': '+x.what),e('small',x.do));return c}):[e('small','Nothing looks stuck or leaking.')]));$('m').replaceChildren(...a.map(n=>{const c=e('div','','c');c.append(e('b',n.host));const w=e('div');w.dataset.h=n.host;c.append(w);
  if(n.error){c.append(e('small','Offline: '+n.error));return c}c.append(e('small',n.phys+' cores ('+n.threads+' threads) · '+n.memTotal.toFixed(0)+' GB memory'));if(n.model)c.append(e('br'),e('small',n.model));if(n.power){const best=Math.max(...a.map(x=>x.power||0)),r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:best,value:n.power});g.ariaLabel='Power';r.title='One core: '+n.core+' points';r.append(e('span','Power'),g,e('span',String(n.power)));c.append(r)}for(const[k,v]of[['CPU',n.cpu],['Memory',n.mem],['Disk',n.diskUsed]]){const r=e('div','','r'),g=document.createElement('meter');Object.assign(g,{min:0,max:100,high:80,low:70,optimum:0,value:v});g.ariaLabel=k;r.append(e('span',k),g,e('span',Math.round(v)+'%'));c.append(r)}
@@ -1793,7 +1847,14 @@ async function jobs(){try{const a=all=await get('/api/jobs');on();$('j').replace
  r.append(e('td',j.state,j.state),two(j.name,j.doing,j.step&&'Now: '+j.step),two(j.host||'not started',j.host?'':'waits for '+j.on.join(' or ')),two(j.who,j.by),e('td',dur(j.took)),e('td',j.prio||(j.url?'':'normal'),j.prio==='high'?'running':''),e('td',j.why,'y'),e('td',j.url?'':j.id));if(j.url?.startsWith('https://')){const l=e('a','Open on GitHub');l.href=j.url;l.target='_blank';l.rel='noopener';r.lastChild.append(l)}return r}));if(!a.length)$('j').append(e('td','No jobs yet'))}catch{}}
 const jobsNow=jobs;async function log(){if(!sel)return;try{const d=await get('/api/log?id='+encodeURIComponent(sel)+'&from='+encodeURIComponent(from)),p=$('l'),end=p.scrollTop+p.clientHeight>p.scrollHeight-30;$('t').textContent='Log: '+d.name+' '+sel;p.textContent=d.text||'(nothing yet)';if(end)p.scrollTop=p.scrollHeight}catch{}}
 async function mail(){try{const a=await get('/api/mail');$('p').replaceChildren(...a.map(m=>{const r=e('tr');r.append(e('td',m.state,{read:'passed',delivered:'running'}[m.state]),two(m.who,m.by),two(m.to_name,m.project),two((m.re?'Answer: ':'')+m.text),e('td',m.ago+' ago'));r.children[3].firstChild.style.whiteSpace='pre-wrap';return r}));if(!a.length)$('p').append(e('td','No messages yet'))}catch{}}
-machines();jobs();mail();setInterval(mail,20000);setInterval(jobs,3000);setInterval(log,2000)</script></html>"""
+const tag=(t,o,...c)=>{const x=document.createElementNS('http://www.w3.org/2000/svg',t);for(const k in o)x.setAttribute(k,o[k]);x.append(...c);return x},pct=x=>x>0&&x<.01?'<1%':Math.round(100*x)+'%',time=s=>s==null?'–':s<90?Math.round(s)+' s':s<5400?Math.round(s/60)+' min':(s/3600).toFixed(1)+' h';
+function pie(name,rows,part){const sum=rows.reduce((a,x)=>a+part(x),0),f=e('figure'),v=tag('svg',{viewBox:'-105 -96 210 192',role:'img','aria-label':name+': '+rows.map(x=>x.host+' '+pct(part(x)/(sum||1))).join(', ')}),at=(t,r)=>[r*Math.sin(2*Math.PI*t),-r*Math.cos(2*Math.PI*t)].map(z=>z.toFixed(2));let t=0;
+ for(const x of rows){const p=part(x)/(sum||1);if(!p)continue;const to=Math.min(t+p,1),d=p>.9999?'M0-74A74 74 0 1 1 0 74A74 74 0 1 1 0-74Z':'M0 0L'+at(t,74)+'A74 74 0 '+(p>.5?1:0)+' 1 '+at(to,74)+'Z';v.append(tag('path',{d,class:'k'+x.k},tag('title',{},x.host+': '+pct(p))));if(p>=.04){const[a,b]=at(t+p/2,87);v.append(tag('text',{x:a,y:b,'text-anchor':'middle','dominant-baseline':'central'},pct(p)))}t=to}
+ f.append(v,name);return f}
+async function shares(){try{const d=await get('/api/shares'),h=$('h');if(!d.jobs){h.replaceChildren(e('small','No jobs in the last days'));return}const a=d.machines.map((x,i)=>({...x,k:Math.min(i,7)})),ran=a.reduce((s,x)=>s+x.ran,0),t=e('table'),head=e('tr'),sum=e('small'),now=e('b');now.id='n';sum.append(e('b',d.jobs),' jobs done through rack since '+d.since+', ',now,' running now. A job counts when it is done. GitHub Actions jobs are not counted.');
+ for(const x of['Machine','Running now','Jobs done','Per day','Time per job','Running time','Wait before start'])head.append(e('th',x));t.append(head,...a.map(x=>{const r=e('tr'),c=e('td'),i=e('i','','k'+x.k);c.append(i,x.host);const n=e('td');n.dataset.n=x.host;r.append(c,n,e('td',x.jobs+' ('+pct(x.jobs/d.jobs)+')'),e('td',x.perDay.toFixed(1)),e('td',time(x.each)),e('td',time(x.ran)+' ('+pct(x.ran/(ran||1))+')'),e('td',time(x.waited)));return r}));
+ h.replaceChildren(pie('Jobs done',a,x=>x.jobs),pie('Running time',a,x=>x.ran),t,sum);on()}catch{}}
+shares();setInterval(shares,15000);machines();jobs();mail();setInterval(mail,20000);setInterval(jobs,3000);setInterval(log,2000)</script></html>"""
 
 
 def ui(a):
@@ -1815,14 +1876,15 @@ def ui(a):
             time.sleep(.1)
         return cache[key][1]
     def pool():
-        nodes = machines(a); hist = sample(nodes); out = []; fast = speeds()
+        nodes = machines(a); hist = sample(nodes); out = []; fast = speeds(); names = {n["host"]: n["node"] for n in nodes if n.get("node") and n["host"] in hosts_of()}
+        if names: t = NAMES.with_suffix(".tmp"); t.write_text(json.dumps(names)); t.replace(NAMES)
         for n in nodes:
             if "error" in n: out.append({"host": n["host"], "error": n["error"]}); continue
             cpu, mem = used(n); out.append({"host": n["host"], "cpu": cpu, "mem": mem, "disk": round(n["disk_free"] * GB), "slots": slots(n, a), "diskTotal": round(n["disk_total"] * GB), "diskUsed": 100 - 100 * n["disk_free"] / (n["disk_total"] or n["disk_free"] or 1),
                                             "phys": n["phys"], "threads": n["cores"], "memFree": n["mem_free"] / 1024, "memTotal": n["mem_total"] / 1024, "busy": by_hand(n) or no_disk(n), "room": n["room"] * GB, "apps": apps(n), "off": n.get("off"), "disks": [{"at": d["at"], "free": round(d["free"] * GB), "total": round(d["total"] * GB)} for d in n["disks"]],
                                             "model": n["model"], "power": fast.get(n["host"], {}).get("all"), "core": fast.get(n["host"], {}).get("one")})
         out[1:] = sorted(out[1:], key=lambda x: -(x.get("power") or 0))  # the strongest first, after this machine
-        return {"nodes": [{"host": n["host"], "jobs": n.get("jobs", [])} for n in nodes], "machines": out, "total": total_line(nodes), "attention": suspects(nodes, all_jobs(), hist)}
+        return {"nodes": [{"host": n["host"], "node": n.get("node"), "jobs": n.get("jobs", [])} for n in nodes], "machines": out, "total": total_line(nodes), "attention": suspects(nodes, all_jobs(), hist)}
     def watch():
         while True:
             try:
@@ -1854,6 +1916,7 @@ def ui(a):
             if u.path == "/": return self.out(200, "text/html; charset=utf-8", UI.encode())
             if u.path == "/api/machines": d = {**cached("m", 10, pool), "age": time.time() - min(cache[k][0] for k in ("m", "else") if k in cache)}
             elif u.path == "/api/jobs": d = joblist()
+            elif u.path == "/api/shares": d = cached("shares", 15, lambda: shares(cached("m", 10, pool)["nodes"]))
             elif u.path == "/api/mail": d = cached("mail", 20, post_box)
             elif u.path == "/api/log":
                 i, far = (parse_qs(u.query).get(k, [""])[0] for k in ("id", "from"))
@@ -1978,7 +2041,7 @@ def main():
         q = s.add_parser(k); q.set_defaults(f=f); q.add_argument(first, help="computer, or computer/project" if k == "send" else "the message to answer"); q.add_argument("text", nargs="+", help="the message, or - to read it from the input"); q.add_argument("--json", action="store_true"); asks(q)
     q = s.add_parser("inbox"); q.set_defaults(f=inbox); q.add_argument("--json", action="store_true"); q.add_argument("--all", action="store_true", help="also those already read")
     q = s.add_parser("sent"); q.set_defaults(f=sent); q.add_argument("id", nargs="?"); q.add_argument("--json", action="store_true")
-    for k, f in (("_post", post), ("_mail", exchange), ("_letters", lambda a: print(json.dumps(letters(MAIL)[-200:])))): s.add_parser(k).set_defaults(f=f)
+    for k, f in (("_done", lambda a: print(json.dumps(tallies()))), ("_post", post), ("_mail", exchange), ("_letters", lambda a: print(json.dumps(letters(MAIL)[-200:])))): s.add_parser(k).set_defaults(f=f)
     q = s.add_parser("_job"); q.set_defaults(f=job_main); q.add_argument("id")
     for k, f in (("_follow", follow), ("_accept", accept), ("_tell", told), ("_load", take_report), ("_poll", poll), ("_withdraw", withdraw), ("_decline", decline), ("_stop", stop), ("_results", results), ("_drop", drop)):
         q = s.add_parser(k); q.set_defaults(f=f)
