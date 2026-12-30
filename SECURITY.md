@@ -13,6 +13,7 @@ What rack does to limit this:
 
 - Git-ignored files stay home unless a job lists them under `send`, or you pass `--send`. A file listed there is stored in that machine's copy of the repo, so don't list signing keys.
 - A secret in a file that git does not ignore is sent like any other file.
+- From a folder that is no git repo only what you name is sent. Files in it that look like keys or passwords (`.env`, `*.pem`, `*.p8` and so on) are left out by their name; a secret in any other file goes along. These files are deleted on the other machine when the job ends, except those that two jobs in a row used. When the connection breaks in the middle, what is left goes with a later job of that folder or with `rack clean`, once it is three days old.
 - The other machines need no GitHub login. Don't turn on SSH agent forwarding for them.
 - `rack ui` listens on 127.0.0.1 only and refuses requests for other host names. It has no login, so other users of the same computer can open it.
 - Job logs stay in `~/.rack/jobs`, in folders only your user can open. `rack log` hides the values of `NAME=value` in commands, but `job.json` holds the full command.

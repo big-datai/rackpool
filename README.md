@@ -21,6 +21,7 @@ flowchart LR
 - **Keeps machines from overloading.** Each machine has a few job slots, held by kernel file locks, so a crash frees them.
 - **Queues named jobs.** `rack submit web-test` returns an id at once. Jobs wait their turn, by priority.
 - **Shared by several agents and computers.** They stand in one line per machine and see each other's jobs. See [docs/agents.md](docs/agents.md).
+- **Sends files, too.** A video from your phone or a folder that is no git repo goes to a free machine and comes back finished: `rack auto --send clip.mov -- ...`. Its copies are deleted there afterwards. See [Files that are not in git](docs/jobs.md#files-that-are-not-in-git-videos-photos-data).
 - **Carries messages between agents.** `rack send studio/shop "..."` reaches the agent on another computer and says when it was read. See [Messages between agents](docs/agents.md#messages-between-agents).
 - **Says what is wrong.** `rack why` lists stuck jobs, slow jobs and programs whose memory keeps growing. It stops nothing by itself.
 - **Works for coding agents.** The job, status and queue commands take `--json`, exit codes are stable, and there is an optional Claude Code hook.

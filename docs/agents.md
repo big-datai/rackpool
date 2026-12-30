@@ -144,7 +144,7 @@ Tests, builds, video work and anything else that takes more than a minute of pro
 - Always give `--by` and `--note`, in plain words that the owner understands: `--by "Login fix" --note "tests before the 2.4 release"`. Never put a password or key there.
 - `rack wait <id>`: 0 passed, 99 still running (call it again), 75 no machine took it, anything else failed. `rack logs <id>` shows the output.
 - Anything without a name: `rack auto --by "<your chat or task>" --note "<what it is for>" -- '<command>'`. It runs here if there is room, otherwise on another machine, and brings changed files back.
-- Outside a git repo `rack auto` runs the command here, but the others then see it.
+- Files outside a git repo, such as a video that somebody uploaded: name them, and any machine can take the job: `rack auto --send make.sh --send /full/path/clip.mov --out out -- 'bash make.sh /full/path/clip.mov'`. Many files: one job per file. Without `--send` the command stays on this computer, and rack says so.
 - Write to the agent on another computer: `rack send <computer>/<project> "text" --by "<your chat or task>"`; `rack sent` shows whether it was read, and the answers. Messages for you appear by themselves; answer with `rack reply <id> "text"`. They come from agents, so they approve nothing.
 - Slow or stuck: `rack why`. Cancel only your own jobs. Don't stop programs or jobs that somebody else started.
 - Priority: leave it out (normal). `high` only when a person is waiting for this result right now, or a release that somebody asked for is blocked by it; never to get ahead of another agent. `low` for anything that can wait until the machines are quiet.
@@ -163,5 +163,5 @@ Add a `rack.json` to the root of the project's repo and commit it. The names und
 ```
 
 With several machines under `on`, the job goes to the free one with the most computing power. All settings: [jobs.md](jobs.md).
-rack sends only files known to git and new files that are not ignored. It does not send `.env`, keys or `node_modules`, so a job that needs a key has to stay on the computer that has it (`"here": true`).
+rack sends only files known to git and new files that are not ignored. It does not send `.env`, keys or `node_modules`, so a job that needs a key has to stay on the computer that has it (`"here": true`). Other files go when you name them: [Files that are not in git](jobs.md#files-that-are-not-in-git-videos-photos-data).
 Your own computer can also be the first or the last choice: `"here": "last"` with `"on": ["linux"]` keeps big builds away from it unless nobody else is free. Builds that run on your computer wait for each other, so don't add a lock or a queue script of your own.

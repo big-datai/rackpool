@@ -22,7 +22,7 @@
   status, where, routes, submit, jobs, wait, logs, priority, cancel and why take --json
   rack install|uninstall   route Claude Code's heavy commands through `rack auto`
 """
-import argparse, concurrent.futures as cf, fcntl, hashlib, json, os, pathlib, re, shlex, shutil
+import argparse, concurrent.futures as cf, fcntl, filecmp, fnmatch, glob, hashlib, json, os, pathlib, re, shlex, shutil
 import signal, socket, subprocess, sys, tempfile, threading, time, uuid
 
 HOSTS = pathlib.Path(os.environ.get("RACK_HOSTS", "~/.config/rack/hosts")).expanduser()
@@ -196,18 +196,25 @@ if [ -n "$alone" ]; then
   perl -e 'use Fcntl ":flock"; open(F,">&=8") or exit 1; exit(flock(F,LOCK_EX|LOCK_NB)?0:1)' || exit 213
 fi
 bare=$root/repos/$repo; ws=$root/ws/$repo-$i; mark=$root/out/$id.mark
-job= watch=
+job= watch= files=; case $repo in plain-*) files=1; esac   # files=1: from a folder that is no git repo, so nothing of it stays here
 cleanup() {
   trap - EXIT TERM INT HUP; exec 2>/dev/null
   [ -z "$job" ] || { kill -s TERM -- "-$job"; rm -f "$root/run/$job"; }
   [ -z "$watch" ] || kill -s TERM -- "-$watch"
-  rm -f "$mark"
+  rm -f "$mark"; [ -z "$files" ] || { cd /; rm -rf "$ws"; git -C "$bare" worktree prune; }
 }
 trap cleanup EXIT; trap 'exit 143' TERM INT HUP
 rm -f "$root/queue/$key"
 git --git-dir="$ws/.git" rev-parse -q --verify HEAD >/dev/null 2>&1 || { rm -rf "$ws"; git -C "$bare" worktree prune; git -C "$bare" worktree add -q --detach "$ws" "$sha"; } || exit 214
-cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq || exit 214
+cd "$ws" && rm -f "$(git rev-parse --git-dir)/index.lock" && git checkout -qf --detach "$sha" && git clean -fdq ${files:+-x} || exit 214
+rm -f "$bare/coming.$sha"
 touch "$ws"; ws=$(pwd -P); cd "$ws"; echo "RACKWS=$ws" >&2   # real path, so jobs print it even when the home folder is a link
+export RACK_TOP="$ws"
+case $cmd in *@RACK_TOP@*) cmd=$(printf %s "$cmd" | perl -0pe 's/\@RACK_TOP\@/$ENV{RACK_TOP}/g');; esac
+if [ -n "$files" ]; then
+  mkdir -p "./$sub"; eval "set -- $outs"
+  for o in "$@"; do case $o in *[*?[]*) ;; */) mkdir -p "$o";; *) mkdir -p "$(dirname "$o")";; esac; done
+fi
 exec 3<&0
 INNER='
 mark=$1 sub=$2 cmd=$3; shift 3
@@ -226,6 +233,12 @@ perl -e 'setpgrp; 1 while sysread(STDIN,$_,4096); kill "TERM",$ARGV[0]' $$ <&3 >
 wait "$job"; rc=$?
 [ -e "$mark" ] || exit "$rc"
 cd "$ws"
+if [ -n "$files" ]; then   # all that the job wrote, or what it wrote under its `out`
+  eval "set -- $outs"; [ $# -gt 0 ] || set -- .
+  for o in "$@"; do (IFS=; for p in $o; do [ ! -e "$p" ] || find "$p" \( -name .git -o -name node_modules -o -name __pycache__ -o -name .rack-in \) -prune -o \( -type f -o -type l \) -cnewer "$mark" -print; done); done | sort -u >"$root/out/$id.list"
+  [ ! -s "$root/out/$id.list" ] || tar -cf "$root/out/$id.tar" -T "$root/out/$id.list" || { [ "$rc" != 0 ] || rc=74; }
+  rm -f "$root/out/$id.list"; exit "$rc"
+fi
 # 1) tracked + new files come back as a commit, 2) ignored build/test output as a tar
 git add -A && tree=$(git write-tree) && out=$(GIT_AUTHOR_NAME=rack GIT_AUTHOR_EMAIL=rack@local GIT_COMMITTER_NAME=rack GIT_COMMITTER_EMAIL=rack@local git commit-tree "$tree" -p "$sha" -m out) && git update-ref "refs/rack/out/$id" "$out"
 eval "set -- $outs"
@@ -237,6 +250,7 @@ cat "$root/out/$id.names" |
   sort -u | git check-ignore --stdin >"$root/out/$id.list" 2>/dev/null
 [ ! -s "$root/out/$id.list" ] || tar -cf "$root/out/$id.tar" -T "$root/out/$id.list"
 rm -f "$root/out/$id.list" "$root/out/$id.names"
+if [ -d .rack-in ]; then rm -rf .rack-in; git reset -q "$sha^" >/dev/null 2>&1; rm -f "$(git rev-parse --git-dir)/logs/HEAD"; fi   # files from outside the repo don't stay
 exit "$rc"
 """
 
@@ -259,8 +273,10 @@ drop() { rm -rf "$root/ws/$1"; git -C "$root/repos/${1%-*}" worktree prune; }
 built() { [ ! -e "$1/.git" ] || git -C "$1" clean -ffdXq -e '!node_modules'; }
 each drop 999999999 20160
 find "$root/out/" -type f -mtime +3 -exec rm -f {} +
+find "$root"/repos/*.git -maxdepth 1 -name 'coming.*' -mmin +1440 -exec rm -f {} + 2>/dev/null
 for r in "$root"/repos/*.git; do
-  old=$(git -C "$r" for-each-ref --format='%(committerdate:unix) %(refname)' refs/rack | awk -v t="$(($(date +%s) - 1209600))" '$1 < t && $2 != "refs/rack/keep" {print "delete " $2}')
+  age=1209600; case $r in */plain-*) age=259200; esac
+  old=$(git -C "$r" for-each-ref --format='%(committerdate:unix) %(refname)' refs/rack | awk -v t="$(($(date +%s) - age))" '$1 < t && $2 != "refs/rack/keep" {print "delete " $2}')
   [ -z "$old" ] || { echo "$old" | git -C "$r" update-ref --stdin; git -C "$r" gc -q --prune=2.weeks.ago; }
 done
 each built "$roomy" 1440
@@ -520,20 +536,186 @@ def git(*args):
 
 
 def ship(host, repo, sha):
+    """Send this commit. Only what the machine doesn't have yet travels."""
+    files = repo.startswith("plain-"); extra = files or carries(sha)
     # made aside and moved into place, so two first jobs at the same moment can't trip over each other;
     # the second move lands inside the finished repo and is removed
-    init = ('r=$HOME/.rack/repos; d=$r/$1; [ -f "$d/HEAD" ] && exit 0; mkdir -p "$r" && n=$(mktemp -d "$r/new.XXXXXX") && git init -q --bare "$n" || exit 1; '
-            'mv "$n" "$d" 2>/dev/null; rm -rf "$n" "$d/${n##*/}"; [ -f "$d/HEAD" ]')
-    if subprocess.run([*SSH, host, remote(init, repo)], stdin=subprocess.DEVNULL).returncode:
+    init = ('r=$HOME/.rack/repos; d=$r/$1; if [ ! -f "$d/HEAD" ]; then mkdir -p "$r" && n=$(mktemp -d "$r/new.XXXXXX") && git init -q --bare "$n" || exit 1; '
+            'case $1 in plain-*) git -C "$n" config receive.unpackLimit 1000000; echo "*" >"$n/info/exclude"; esac; '
+            'mv "$n" "$d" 2>/dev/null; rm -rf "$n" "$d/${n##*/}"; [ -f "$d/HEAD" ] || exit 1; fi; [ -z "$2" ] || { git -C "$d" config core.looseCompression 0; : >"$d/coming.$2"; }')
+    if subprocess.run([*SSH, host, remote(init, repo, sha if extra else "")], stdin=subprocess.DEVNULL).returncode:
         return False
     env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
-    for i in range(8):
-        p = subprocess.run(["git", "push", "--quiet", "--no-verify", f"{host}:.rack/repos/{repo}", f"{sha}:refs/rack/{sha}"], env=env, capture_output=True, text=True)
-        if not p.returncode: return True
-        # another job is sending the same commit, or creating the folder, right now: a moment later it is there already
-        if not re.search(r"cannot lock ref|failed to update ref|reference already exists|does not appear to be a git repository|not a git repository", p.stderr): break
-        time.sleep(.3 * (i + 1))
-    sys.stderr.write(p.stderr); return False
+    def push(what, *how):
+        for i in range(8):
+            p = subprocess.run(["git", *how, "push", "--progress" if how else "--quiet", "--no-verify", f"{host}:.rack/repos/{repo}", f"{what}:refs/rack/{what}"], env=env, capture_output=True, text=True, errors="replace")
+            if not p.returncode: return p.stderr
+            # another job is sending the same commit, or creating the folder, right now: a moment later it is there already
+            if not re.search(r"cannot lock ref|failed to update ref|reference already exists|does not appear to be a git repository|not a git repository", p.stderr): break
+            time.sleep(.3 * (i + 1))
+        sys.stderr.write(p.stderr); return None
+    if not extra: return push(sha) is not None
+    old = subprocess.run(["git", "rev-parse", "-q", "--verify", sha + "^"], capture_output=True, text=True).stdout.strip()
+    if old and not files and push(old) is None: return False  # the code first, so that the files come apart from it and can go again
+    said = push(sha, "-c", "core.compression=0", "-c", "pack.compression=0", "-c", "pack.window=0")
+    if said is None: return False
+    if m := re.findall(r"([\d.]+ [MG]iB) \| ([\d.]+ .iB/s)", said): say(f"sent {m[-1][0]} to {host} at {m[-1][1]}")
+    return True
+
+
+# ---- files that are not in a git repo: a video from a phone, or a folder that never was a repo ---
+# They travel like code does, as a commit, but the commit and its files live in a folder of their own per job (~/.rack/repos/sent/<id>),
+# not in your repo. It goes when the job ends, here and on the other machines. Only what the job before it sent as well stays there, so shared files travel once.
+SENT = pathlib.Path.home() / ".rack/repos/sent"
+SECRET = ("*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.mobileprovision", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".env", ".env.*", ".netrc", ".npmrc", ".pypirc",
+          ".ssh", ".aws", ".gnupg", ".gcloud", "credentials*.json", "service-account*.json", "application_default_credentials.json")
+JUNK = (".git", ".DS_Store", "node_modules", "__pycache__", ".rack-*.part", "rack-results-*")
+OURS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+FORGET = r"""
+b=$HOME/.rack/repos/$2; rm -f "$HOME/.rack/out/$1.tar"; git -C "$b" update-ref -d "refs/rack/out/$1"
+case $2 in plain-*) ;; *) git -C "$b" cat-file -e "$3:.rack-in" 2>/dev/null || exit 0;; esac
+old=$(git -C "$b" rev-parse -q --verify "$3^") && git -C "$b" update-ref refs/rack/keep "$old" || git -C "$b" update-ref -d refs/rack/keep
+git -C "$b" update-ref -d "refs/rack/$3"; rm -f "$b/coming.$3"; git -C "$b" worktree prune
+case $2 in plain-*) git -C "$b" for-each-ref --format='%(committerdate:unix) %(refname)' refs/rack | awk -v t="$(($(date +%s) - 259200))" '$1 < t && $2 != "refs/rack/keep" {print "delete " $2}' | git -C "$b" update-ref --stdin;; esac   # from jobs that broke off
+[ -n "$(find "$b" -maxdepth 1 -name 'coming.*' -mmin -120)" ] || git -C "$b" prune --expire=now   # not while files arrive that no ref names yet
+"""
+
+
+def carries(sha): return subprocess.run(["git", "cat-file", "-e", f"{sha}:.rack-in"], capture_output=True).returncode == 0
+
+
+def under(p, top):
+    """The path of p from top, or None when it is outside."""
+    for a, b in ((os.path.abspath(p), os.path.abspath(top)), (os.path.realpath(p), os.path.realpath(top))):
+        if a == b or a.startswith(b.rstrip("/") + "/"): return os.path.relpath(a, b)
+
+
+def guest(p):
+    """Where a file from outside the folder lies in the job's copy."""
+    p = os.path.realpath(p); return f".rack-in/{hashlib.sha256(p.encode()).hexdigest()[:8]}/{re.sub(r'[^A-Za-z0-9._-]', '_', os.path.basename(p)).lstrip('-') or 'file'}"
+
+
+def swapped(cmd, top, send, files):
+    """The command as the other machine needs it: its own path instead of this computer's. It fills in @RACK_TOP@."""
+    out = {top: "@RACK_TOP@", os.path.realpath(top): "@RACK_TOP@"} if files else {}
+    for p in send:
+        if under(p, top) is None:
+            for x in (os.path.abspath(p), os.path.realpath(p)): out[x] = "@RACK_TOP@/" + guest(p)
+    ways = {w: to for p, to in out.items() for w in (p, re.sub(r"([^\w@%+=:,./-])", r"\\\1", p), p.replace("'", "'\"'\"'"))}
+    if not ways: return cmd
+    return re.sub("(?<![\\w./-])(" + "|".join(map(re.escape, sorted(ways, key=len, reverse=True))) + r")(?=$|[/\s\"';&|()<>:,])", lambda m: ways[m[1]], cmd)
+
+
+def gather(top, send):
+    """{path in the job's copy: file here} and what was left out because it looks like a password or a key."""
+    out, left = {}, []
+    def like(name, pats): return any(fnmatch.fnmatch(name, x) for x in pats)
+    for p in send:
+        to = under(p, top); to = guest(p) if to is None else to
+        if not os.path.isdir(p): out[to] = p; continue   # named itself: always sent
+        for d, dirs, files in os.walk(p):
+            at = os.path.normpath(os.path.join(to, os.path.relpath(d, p)))
+            for x in list(dirs):
+                if like(x, SECRET): left.append(os.path.join(d, x))
+                if like(x, SECRET + JUNK): dirs.remove(x)
+                elif os.path.islink(os.path.join(d, x)): out[os.path.normpath(os.path.join(at, x))] = os.path.join(d, x)
+            for x in files:
+                if like(x, SECRET): left.append(os.path.join(d, x))
+                elif not like(x, JUNK) and os.path.isfile(os.path.join(d, x)): out[os.path.normpath(os.path.join(at, x))] = os.path.join(d, x)
+    if bad := [f for x in out.items() for f in x if "\n" in f]: sys.exit(f"rack: a file name with a line break can't be sent: {bad[0]!r}")
+    return out, [x for x in left if x not in out.values()]
+
+
+def stage(files):
+    """These files as lines for the index of git."""
+    links = {t: f for t, f in files.items() if os.path.islink(f) and os.path.isdir(f)}; real = {t: f for t, f in files.items() if t not in links}
+    p = subprocess.run(["git", "-c", "core.compression=0", "hash-object", "-w", "--no-filters", "--stdin-paths"], input="".join(f"{os.path.abspath(f)}\n" for f in real.values()), capture_output=True, text=True)
+    if p.returncode: sys.exit("rack: " + p.stderr.strip())
+    rows = {t: f"{'100755' if os.access(f, os.X_OK) else '100644'} {h}\t{t}" for (t, f), h in zip(real.items(), p.stdout.split())}
+    for t, f in links.items(): rows[t] = f"120000 {subprocess.run(['git', 'hash-object', '-w', '--stdin'], input=os.readlink(f), capture_output=True, text=True, check=True).stdout.strip()}\t{t}"
+    return rows
+
+
+def looks(top, outs):
+    """{path: [time, size]} of what lies here before the job, under `out` or everywhere. What changes later is newer than the job's result."""
+    got = {}
+    def add(f):
+        try: s = os.lstat(f)
+        except OSError: return
+        got[os.path.relpath(f, top)] = [s.st_mtime_ns, s.st_size]
+    for p in [x for o in outs for x in glob.glob(os.path.join(glob.escape(top), o))] or ([] if outs else [top]):
+        if not os.path.isdir(p): add(p); continue
+        for d, dirs, files in os.walk(p):
+            dirs[:] = [x for x in dirs if not any(fnmatch.fnmatch(x, j) for j in JUNK)]
+            for x in files: add(os.path.join(d, x))
+    return got
+
+
+def plain_name(top): return f"plain-{hashlib.sha256(f'{socket.gethostname()} {os.path.realpath(top)}'.encode()).hexdigest()[:12]}.git"
+
+
+def aim(box, top, files):
+    """From now on git in this process reads and writes the job's own folder."""
+    if files: os.environ.update(GIT_DIR=str(box), GIT_WORK_TREE=top)
+    else:
+        own = git("-C", top, "rev-parse", "--git-path", "objects")
+        os.environ.update(GIT_OBJECT_DIRECTORY=str(pathlib.Path(box, "objects")), GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(top, own))
+
+
+def outside(): return {k: v for k, v in os.environ.items() if k not in OURS}
+
+
+def wrap_up(top, send, outs, files):
+    """Snapshot of files that git doesn't have: (commit, its folder). files: the folder is no repo, so only what `send` names goes."""
+    SENT.mkdir(parents=True, exist_ok=True)
+    for old in SENT.iterdir():
+        if old.is_dir() and time.time() - old.stat().st_mtime > 7 * 86400: shutil.rmtree(old, ignore_errors=True)
+    box = SENT / uuid.uuid4().hex[:16]; subprocess.run(["git", "init", "-q", "--bare", box], check=True, env=outside()); os.chmod(box, 0o700)
+    aim(box, top, files)
+    if not files: return snapshot(top, send), box
+    seen = looks(top, outs); what, left = gather(top, send)
+    if left: say(f"left out, they look like passwords or keys: {', '.join(left[:5])}{f' and {len(left) - 5} more' if len(left) > 5 else ''}. If the job needs one, name that file itself with --send")
+    if not what: sys.exit("rack: there is nothing to send: --send names no file")
+    rows = stage(what); last = SENT / (plain_name(top) + ".last")
+    try: before = set(last.read_text().split("\0"))
+    except OSError: before = set()
+    both = [r for t, r in rows.items() if r in before and not t.startswith(".rack-in/")]; last.write_text("\0".join(rows.values())); os.chmod(last, 0o600)
+    def commit(rows, day, *more):
+        env = {**os.environ, "GIT_INDEX_FILE": str(box / "rack-index"), **{f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "rack"), ("EMAIL", "rack@local"), ("DATE", day))}}
+        def g(*c, **k): return subprocess.run(["git", *c], env=env, check=True, capture_output=True, text=True, **k).stdout.strip()
+        g("read-tree", "--empty"); g("update-index", "-z", "--index-info", input="".join(f"{r}\0" for r in rows)); return g("commit-tree", g("write-tree"), *more)
+    # what this job shares with the one before it is a commit of its own, always with the same name, so the other machines keep it and get it once
+    base = ["-p", commit(both, "@1000000000 +0000", "-m", "shared")] if both else []
+    sha = commit(rows.values(), f"@{int(time.time())} +0000", *base, "-m", f"rack files {box.name}")
+    (box / "seen.json").write_text(json.dumps(seen)); return sha, box
+
+
+def unpack(stream, top, id_, box=None):
+    """Put the results in their places. A file that changed here since the job was sent stays, the job's version goes beside it. True: all in place."""
+    try: seen = json.loads(pathlib.Path(box, "seen.json").read_text()) if box else None
+    except OSError: seen = {}
+    part = pathlib.Path(top, f".rack-{id_}.part"); aside = pathlib.Path(top, f"rack-results-{id_}"); shutil.rmtree(part, ignore_errors=True); part.mkdir(); start = time.time()
+    t = subprocess.Popen(["tar", "-xf", "-", "-C", part], stdin=subprocess.PIPE); size = 0
+    try:
+        while b := stream.read(1 << 20): size += len(b); t.stdin.write(b)
+        t.stdin.close()
+    except BrokenPipeError: pass
+    if t.wait(): say("the results did not arrive whole; nothing was changed here"); shutil.rmtree(part, ignore_errors=True); return False
+    took = time.time() - start; n, kept = 0, 0
+    for d, dirs, files in os.walk(part):
+        for x in [*files, *[y for y in dirs if os.path.islink(os.path.join(d, y))]]:
+            f = pathlib.Path(d, x); rel = str(f.relative_to(part)); to = pathlib.Path(os.path.realpath(os.path.join(top, rel)) if not f.is_symlink() else os.path.join(top, rel)); n += 1
+            try: s = os.lstat(os.path.join(top, rel)); now = [s.st_mtime_ns, s.st_size]
+            except OSError: now = None
+            try:
+                if now and to.is_file() and not f.is_symlink() and filecmp.cmp(f, to, shallow=False): continue
+                if now and seen is not None and now != seen.get(rel): raise FileExistsError
+                to.parent.mkdir(parents=True, exist_ok=True); shutil.move(str(f), str(to)) if not f.is_symlink() else os.replace(f, to)
+            except OSError: kept += 1; at = aside / rel; at.parent.mkdir(parents=True, exist_ok=True); os.replace(f, at)
+    shutil.rmtree(part, ignore_errors=True)
+    if n: say(f"{n} file{'s' * (n > 1)} came back, {size / 1e6:.0f} MB in {took:.1f} s")
+    if kept: say(f"{kept} of them changed here meanwhile; yours stayed, the job's are in {aside}")
+    return not kept
 
 
 def run(a):
@@ -636,7 +818,7 @@ def tally():
         except (ValueError, IndexError, StopIteration): continue
         since = since or at
         if now - at > (KEPT + 1) * 86400: continue
-        m = out.setdefault(time.strftime("%Y-%m-%d", time.localtime(at)), {}).setdefault("here" if f[1] in ("here", "here (all busy)") else f[1], [0, 0, 0, 0]); m[0] += 1; m[1] += ran
+        m = out.setdefault(time.strftime("%Y-%m-%d", time.localtime(at)), {}).setdefault("here" if f[1].startswith("here") else f[1], [0, 0, 0, 0]); m[0] += 1; m[1] += ran
         if w := re.fullmatch(r"waited (\d+)s", f[-1]): m[2] += int(w[1]); m[3] += 1
     try: names = json.loads(NAMES.read_text())
     except (OSError, ValueError): names = {}
@@ -691,10 +873,10 @@ def leave_mark(pid, t):
     mark.write_text(f"{int(time.time())}\n{json.dumps(t)}\n"); return mark
 
 
-def run_local(cmd):
+def run_local(cmd, top=None):
     t = tag(cmd)  # before the start: it takes a moment, and the job is to be on the board at once
     p = subprocess.Popen([os.environ.get("SHELL", "/bin/sh"), "-c", cmd], start_new_session=True,
-                         env={**os.environ, "RACK": "off"})
+                         env={**outside(), "RACK": "off", **({"RACK_TOP": top} if top else {})})
     mark = pathlib.Path.home() / ".rack/run" / str(p.pid)
     if os.environ.get("RACK") != "off": leave_mark(p.pid, t)  # RACK=off = by hand
     try: rc = p.wait()
@@ -718,7 +900,13 @@ def snapshot(top, send=()):
         env = {**os.environ, **who, "GIT_INDEX_FILE": str(idx)}
         def g(*c): return subprocess.run(["git", "-C", top, *c], env=env, check=True, capture_output=True, text=True).stdout.strip()
         g("add", "-A")
-        for p in send: g("add", "-f", "--", os.path.relpath(os.path.realpath(p), os.path.realpath(top)))
+        far = [p for p in send if under(p, top) is None]
+        for p in send:
+            if p not in far: g("add", "-f", "--", os.path.relpath(os.path.realpath(p), os.path.realpath(top)) if under(os.path.realpath(p), top) else under(p, top))
+        if far:
+            what, left = gather(top, far)
+            if left: say(f"left out, they look like passwords or keys: {', '.join(left[:5])}. If the job needs one, name that file itself")
+            subprocess.run(["git", "-C", top, "update-index", "-z", "--add", "--index-info"], env=env, check=True, input="".join(f"{r}\0" for r in stage(what).values()), text=True)
         return g("commit-tree", g("write-tree"), "-p", "HEAD", "-m", "rack snapshot")
 
 
@@ -729,10 +917,15 @@ def dep_dirs(top):
     return [d for d in dirs if os.path.isdir(os.path.join(top, d, "node_modules"))]
 
 
-FORGET = 'rm -f "$HOME/.rack/out/$1.tar"; git -C "$HOME/.rack/repos/$2" update-ref -d "refs/rack/out/$1"'
 
 
-def fetch_back(host, repo, sha, id_, top, tree=True):
+def fetch_back(host, repo, sha, id_, top, tree=True, box=None):
+    if repo.startswith("plain-"):
+        p = subprocess.Popen([*SSH, host, remote('o=$HOME/.rack/out/$1.tar; if [ -f "$o" ]; then cat "$o"; else head -c 10240 /dev/zero; fi', id_)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        ok = unpack(p.stdout, top, id_, box); p.stdout.close(); got = p.wait() == 0
+        if got: subprocess.run([*SSH, host, remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True)
+        else: say(f"could not fetch the results from {host}")
+        return ok and got
     env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
     ref, ok = f"refs/rack/out/{id_}", True
     f = argparse.Namespace(returncode=0) if not tree else subprocess.run(["git", "-C", top, "fetch", "-q", "--no-tags", "--no-write-fetch-head",
@@ -747,7 +940,7 @@ def fetch_back(host, repo, sha, id_, top, tree=True):
             say(f"files changed here meanwhile; nothing overwritten, results saved in {d}/{id_}.patch")
         elif patch: say("changed files copied back")
         subprocess.run(["git", "-C", top, "update-ref", "-d", ref])
-    p = subprocess.Popen([*SSH, host, remote('o=$HOME/.rack/out/$1.tar; [ ! -f "$o" ] || cat "$o"; ' + FORGET, id_, repo)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    p = subprocess.Popen([*SSH, host, remote('o=$HOME/.rack/out/$1.tar; [ ! -f "$o" ] || cat "$o"; ' + FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     head = p.stdout.read(512)
     if head:
         t = subprocess.Popen(["tar", "-xf", "-", "-C", top], stdin=subprocess.PIPE)
@@ -758,12 +951,13 @@ def fetch_back(host, repo, sha, id_, top, tree=True):
     return ok
 
 
-setup_failed, no_program = {}, {}
+setup_failed, no_program, lost = {}, {}, {}
 MAC_ONLY = re.compile(r"(?<![\w.-])(?:xcodebuild|xcrun|xcodegen|simctl|swift|swiftc|swiftlint|pod|osascript|codesign|plutil|hdiutil|lipo)\b(?![./-])")
 PATIENCE = 600  # seconds a job waits for the machines in ~/.config/rack/first when others may take it too
 
 
 def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
+    files = repo.startswith("plain-")
     id_ = uuid.uuid4().hex[:12]; ws = [None]
     p = subprocess.Popen([*SSH, n["host"], remote(AUTO, repo, sha, slots(n, a), cmd, id_, sub, shlex.join(deps), shlex.join(a.out), "only" if a.only_out else "", t["key"], json.dumps(t), "alone" if a.alone else "")],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -782,14 +976,16 @@ def run_remote(n, a, repo, sha, cmd, top, sub, deps, t, started):
         p.stdin.close()
         try: p.wait(5)
         except subprocess.TimeoutExpired: p.kill()
+        if files or carries(sha): subprocess.run([*SSH, n["host"], remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True)
         return 130
     for t in ts: t.join(5)
     if rc == SETUP_FAILED: setup_failed[n["host"]] = 1
     if rc in (BUSY, SETUP_FAILED) or not ws[0]: return None
+    if rc == 255 and a.rerun and sum(lost.values()) < 2: lost[n["host"]] = lost.get(n["host"], 0) + 1; return None
     if rc == 255: say(f"lost {n['host']} mid-job; not rerun automatically"); return rc
     if rc == 127 and not a.on:
-        no_program[n["host"]] = 1; subprocess.run([*SSH, n["host"], remote(FORGET, id_, repo)], stdin=subprocess.DEVNULL, capture_output=True); return None
-    ok = fetch_back(n["host"], repo, sha, id_, top, tree=not a.only_out)
+        no_program[n["host"]] = 1; subprocess.run([*SSH, n["host"], remote(FORGET, id_, repo, sha)], stdin=subprocess.DEVNULL, capture_output=True); return None
+    ok = fetch_back(n["host"], repo, sha, id_, top, tree=not a.only_out, box=a.box)
     if rc: say(f"failed on {n['host']} (exit {rc}). If it looks machine-specific (.env, local services), retry with RACK=off")
     return rc if ok else (rc or 74)
 
@@ -799,18 +995,36 @@ def auto(a):
     if not command: sys.exit("rack: nothing to run")
     cmd = command[0] if len(command) == 1 else shlex.join(command)
     if os.environ.get("RACK") == "off": job_state(state="running", host=HERE, started=time.time()); return run_local(cmd)
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
-    shippable = bool(top) and not os.path.exists(os.path.join(top, ".rack-local")) and HOSTS.exists() and \
-        subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode == 0
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip(); a.files = False
+    if a.folder or a.send and not top:   # not a repo: the files that --send names travel, and nothing else
+        top = os.path.realpath(a.folder or os.getcwd()); a.files = True
+        if under(os.getcwd(), top) is None: sys.exit(f"rack: you are not inside {top}")
+        if not a.send and not a.sha and a.here != "only": sys.exit("rack: --folder sends only what you name with --send FILE-OR-FOLDER (--send . is everything)")
+    if gone := [p for p in a.send if not os.path.exists(p)]: sys.exit(f"rack: missing here, needed by the job: {', '.join(gone)}")
+    stays = "" if not HOSTS.exists() else "this repo has a .rack-local file" if os.path.exists(os.path.join(top or ".", ".rack-local")) else \
+        "" if a.files else f"{os.getcwd()} is not in a git repo, so rack can't know which files the job needs. Name them, and any machine can take it: rack auto --send FILE-OR-FOLDER ... (--send . is this whole folder)" if not top else \
+        "" if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode == 0 else "this git repo has no commit yet"
+    shippable = HOSTS.exists() and not stays
+    if stays and not a.on: say(f"this job stays on this computer: {stays}")
     a.on = [h for x in a.on or [] for h in x.split(",") if h]
     if a.on or a.here:
-        if a.on and not shippable: sys.exit("rack: --on needs a git repo with a commit (and no .rack-local)")
+        if a.on and not shippable: sys.exit(f"rack: --on is not possible here: {stays or 'there is no host list'}")
         a.remote = True
     t, lined = tag(cmd), set()   # lined: machines where we stand in line
     def leave():
         while lined: ticket(lined.pop(), "drop", t)
+    given = a.box   # from `rack submit`; goes when the job is over
+    if a.box: aim(a.box, top, a.files)
     try: return auto_loop(a, cmd, top, shippable, t, lined, leave)
-    finally: leave()
+    finally:
+        leave()
+        if a.box and not given: shutil.rmtree(a.box, ignore_errors=True)
+
+
+def pack(a, top):
+    """The commit for this job, in a folder of its own when git doesn't have all its files."""
+    if a.files or any(under(p, top) is None for p in a.send): sha, a.box = wrap_up(top, a.send, a.out, a.files); return sha
+    return snapshot(top, a.send)
 
 
 def auto_loop(a, cmd, top, shippable, t, lined, leave):
@@ -827,7 +1041,7 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
         def here(note=None):
             lock = local_slot(me, a)
             if not lock: return None
-            with lock: return record("here", start, run_local(cmd), cmd, asked)
+            with lock: return record("here" if shippable else "here (not sent)", start, run_local(cmd, top), cmd, asked)
         def at_home(most):
             """A named job on this computer, in one line with what others send here. None when it can't start now."""
             no = by_hand(me) or a.here != "only" and ("error" in me or max(used(me)) >= most)
@@ -842,8 +1056,8 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
                     if alone: alone.close()
                     return None  # the dispatcher found a machine at this very moment, or doesn't answer
                 leave(); job_state(state="running", host=HERE, started=time.time())
-                if a.sha: job_state(tree=git("rev-parse", snapshot(top, a.send) + "^{tree}"))  # it runs in your folder, which may have changed while it waited
-                try: return record("here", start, run_local(cmd), cmd, asked)
+                if a.sha and not a.files: job_state(tree=git("rev-parse", snapshot(top, a.send) + "^{tree}"))  # it runs in your folder, which may have changed while it waited
+                try: return record("here" if shippable else "here (not sent)", start, run_local(cmd, top), cmd, asked)
                 finally:
                     if alone: alone.close()
         if not ahead and a.here in ("first", "only", "try") and (rc := at_home(a.near)) is not None: return rc
@@ -872,16 +1086,18 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
                 if "error" not in n and not n["off"] and (got := ticket(n["host"], "take", {**t, "ok": n in ready})) is not None: lined.add(n["host"]); seen[n["host"]] = got
         for n in strongest(ready) if a.on else take_turns(ready):
             if sha is None:
-                sha = a.sha or snapshot(top, a.send)
-                common = os.path.realpath(os.path.join(os.getcwd(), git("rev-parse", "--git-common-dir")))
-                repo = a.repo or hashlib.sha256(common.encode()).hexdigest()[:12] + ".git"  # worktrees share one copy
-                sub, deps = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top)), [] if a.no_deps else a.deps or dep_dirs(top)
+                sha = a.sha or pack(a, top); repo = a.repo or repo_name(top, a.files); there = swapped(cmd, top, a.send, a.files)
+                sub, deps = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top)), [] if a.no_deps or a.files else a.deps or dep_dirs(top)
             if not our_turn(seen[n["host"]] if n["host"] in seen else ticket(n["host"], "look", t), t): continue
             if not ship(n["host"], repo, sha): skip.add(n["host"]); say(f"could not send code to {n['host']}"); continue
             if not begin(n["host"]): return NONE_FREE  # its owner has just taken it home
             say(f"running on {n['host']}")
-            rc = run_remote(n, a, repo, sha, cmd, top, sub, deps, t, leave)
+            was = dict(lost); rc = run_remote(n, a, repo, sha, there, top, sub, deps, t, leave)
             if rc is not None: return record(n["host"], start, rc, cmd, asked)
+            if lost != was:
+                say(f"lost {n['host']} in the middle of the job; starting it again{' elsewhere' if len(nodes) > 1 else ''}"); job_state(state="queued", host=None, started=None)
+                if len(nodes) > 1: skip.add(n["host"])
+                continue
             if no_program.pop(n["host"], 0): skip.add(n["host"]); say(f"a program that this command needs is missing on {n['host']}; trying elsewhere"); continue
             failed = setup_failed.pop(n["host"], 0); broken[n["host"]] = broken.get(n["host"], 0) + failed
             say(f"{n['host']} could not take the job" if failed else f"{n['host']} is full right now"); job_state(state="queued", host=None, started=None)
@@ -903,8 +1119,8 @@ def auto_loop(a, cmd, top, shippable, t, lined, leave):
                 say(f"{' / '.join(names)} did not take the job; nothing was run"); return NONE_FREE
             time.sleep(min(8, max(0, deadline - time.time()))); continue
         if not shippable or time.time() >= deadline:
-            say(f"{why}, and no other machine is free; running here anyway")
-            return record("here (all busy)", start, run_local(cmd), cmd, asked)
+            say(f"{why}{', and no other machine is free' if shippable else ''}; running here anyway")
+            return record("here (all busy)" if shippable else "here (not sent)", start, run_local(cmd, top), cmd, asked)
         if not told: say(f"{why}, and no other machine is free; waiting up to {a.wait:g}s"); told = True
         time.sleep(min(8, max(0, deadline - time.time())))
 
@@ -947,6 +1163,8 @@ from the project folder. It picks the machine (you need not care which), include
 uncommitted changes, and copies changed files back. Treat its output and exit code as a local run.
 If the repo has a rack.json, use its named jobs instead: `rack routes`, `rack where <job>`, `rack submit <job>`
 (prints an id), then `rack wait <id>` / `rack logs <id>`. Never choose a machine yourself.
+Heavy work on files that are in no git repo (video, audio, data) goes through rack too. Name what it needs, and one job per file:
+`rack auto --send <script or folder> --send </full/path/clip.mov> --out <results> -- '<command>'`. If rack says that a job stays here, fix that.
 Keep these local (no rack): deploys, git, migrations, dev servers, emulators, e2e, anything using localhost or .env.
 If a remote failure looks machine-specific, rerun once with `RACK=off` in front.
 To write to the agent on another computer: `rack send <computer>/<project> "text" --by "<your chat or task>"`, later `rack sent` for what became
@@ -1187,6 +1405,24 @@ def priority(a):
     store(d, prio=a.level); out(a, public(load(d)), line(load(d))); return 0
 
 
+def repo_name(top, files=False):
+    if files: return plain_name(top)
+    common = os.path.realpath(os.path.join(top, git("-C", top, "rev-parse", "--git-common-dir")))
+    return hashlib.sha256(common.encode()).hexdigest()[:12] + ".git"  # worktrees share one copy
+
+
+def home_of():
+    """(folder of the rack.json that counts here, True when only the files that a job names travel). Such a folder is no git repo, or its rack.json says "git": false."""
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    for d in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents):
+        if (d / "rack.json").exists():
+            try: alone = json.loads((d / "rack.json").read_text()).get("git") is False
+            except (ValueError, AttributeError): alone = False
+            if alone or not top: return str(d), True
+        if top and str(d) == os.path.realpath(top): break
+    return (top, False) if top else sys.exit("rack: no rack.json in this folder or above it, and it is no git repo")
+
+
 def routes_of(top):
     f = pathlib.Path(top, "rack.json")
     if not f.exists(): sys.exit(f"rack: no rack.json in {top}")
@@ -1204,7 +1440,7 @@ def places(r):
     here = r.get("here"); return [HERE] if here is True else [HERE, *r["on"]] if here == "first" else [*r["on"], HERE] if here else r["on"]
 
 
-def public(j): return {k: v for k, v in j.items() if k not in ("argv", "sets", "cwd", "pid", "tree", "spec", "off")}
+def public(j): return {k: v for k, v in j.items() if k not in ("argv", "sets", "cwd", "pid", "tree", "spec", "off", "box")}
 
 
 def out(a, data, text):
@@ -1212,29 +1448,43 @@ def out(a, data, text):
 
 
 def show_routes(a):
-    if a.json: print(json.dumps(routes_of(git("rev-parse", "--show-toplevel")))); return 0
-    for name, r in routes_of(git("rev-parse", "--show-toplevel")).items():
+    if a.json: print(json.dumps(routes_of(home_of()[0]))); return 0
+    for name, r in routes_of(home_of()[0]).items():
         print(f"{name:<18}{' or '.join(places(r)):<14} {r.get('about', '')}")
     return 0
 
 
 def submit(a):
-    top = git("rev-parse", "--show-toplevel"); routes = routes_of(top)
+    top, files = home_of(); routes = routes_of(top)
     if a.name not in routes: sys.exit(f"rack: no job '{a.name}'. Known: {', '.join(routes)}")
     if not os.environ.get("RACK_BY", "").strip(): say('nobody can see who wants this job. Next time add: --by "<your name or chat>" --note "<what it is for>"')
-    r, sets = routes[a.name], []
+    r, sets, given = dict(routes[a.name]), [], {}
     for kv in a.set:
         k, eq, v = kv.partition("=")
         if not eq or not re.fullmatch(r"[A-Za-z_]\w*", k): sys.exit(f"rack: expected NAME=value, got {kv!r}")
         if k not in r.get("params", []): sys.exit(f"rack: '{a.name}' takes no {k}. Allowed: {', '.join(r.get('params', [])) or 'none'}")
-        sets.append(f"export {k}={shlex.quote(v)}; ")
+        sets.append(f"export {k}={shlex.quote(v)}; "); given[k] = v
+    def fill(x):
+        """$NAME in `send` and `out` is the value that this job got."""
+        def value(m):
+            k = m[1] or m[2]
+            if k not in r.get("params", []): return m[0]
+            return given[k] if given.get(k) else sys.exit(f"rack: '{a.name}' needs {k}=value")
+        return re.sub(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", value, x)
+    r["send"], r["out"] = [y for x in map(fill, r.get("send", [])) for y in ([x] if not files or os.path.exists(os.path.join(top, x)) else sorted(os.path.relpath(z, top) for z in glob.glob(os.path.join(glob.escape(top), x))) or [x])], \
+        [x + "/" if files and os.path.isdir(os.path.join(top, x)) and not x.endswith("/") else x for x in map(fill, r.get("out", []))]
+    if bad := [x for x in r["out"] if files and under(os.path.join(top, x), top) is None]: sys.exit(f"rack: 'out' must be inside {top}: {bad[0]}")
+    if files and r.get("here") is not True and not r["send"]: sys.exit(f"rack: {top} is no git repo, so '{a.name}' needs 'send' in rack.json: the files and folders that it uses")
     missing = [p for p in r.get("send", []) if not os.path.exists(os.path.join(top, p))]
     if missing: sys.exit(f"rack: missing here, needed by the job: {', '.join(missing)}")
-    sha = snapshot(top, [os.path.join(top, p) for p in r.get("send", [])]); tree = git("rev-parse", sha + "^{tree}")
+    given_ = argparse.Namespace(files=files, send=[os.path.join(top, p) for p in r["send"]], out=r["out"], box=None)
+    sha = pack(given_, top) if r["send"] or not files else None; tree = git("rev-parse", sha + "^{tree}") if sha else hashlib.sha256(os.urandom(9)).hexdigest(); box = given_.box
     same = [j for j in all_jobs() if j["state"] in OPEN and (j["name"], j["tree"], j["sets"]) == (a.name, tree, sets)]
     if same and a.priority and PRIO[a.priority] > PRIO.get(same[0].get("prio"), 1): store(JOBS / same[0]["id"], prio=a.priority)
+    if box and same: shutil.rmtree(box)
     if same: say("the same job on the same code is already under way"); out(a, public(same[0]), same[0]["id"]); return 0
     done = [j for j in all_jobs() if j["state"] == "passed" and not r.get("out") and (j["name"], j["tree"], j["sets"]) == (a.name, tree, sets) and time.time() - j["ended"] < 86400]
+    if box and done and not a.again: shutil.rmtree(box)
     if done and not a.again: say("already passed on exactly this code (--again runs it anyway)"); out(a, public(done[-1]), done[-1]["id"]); return 0
     JOBS.mkdir(parents=True, exist_ok=True)
     base = time.strftime("%m%d-%H%M%S"); d = None
@@ -1244,34 +1494,34 @@ def submit(a):
         except FileExistsError: continue
     os.chmod(d, 0o700); run_ = "".join(sets) + r["run"]; me = os.path.abspath(__file__); here = {True: "only", False: None}.get(r.get("here", False), r.get("here")); on = [] if here == "only" else r["on"]
     pre = [*(["--disk", str(r["disk"])] if "disk" in r else []), *(["--mem", str(r["mem"])] if "mem" in r else []), "auto"]
-    wait_, busy, flags = ["--wait", str(r.get("wait", 7200))], str(r.get("busy", 90)), ["--sha", sha, "--only-out"]
+    wait_, busy, flags = ["--wait", str(r.get("wait", 7200))], str(r.get("busy", 90)), [*(["--sha", sha] if sha else []), "--only-out", *(["--folder", top] if files else []), *(["--box", str(box)] if box else []), *(["--rerun"] if r.get("rerun") else [])]
     if r.get("alone"): flags += ["--alone"]
     if not r.get("alone", True): flags += ["--shared"]
     for o in r.get("out", []): flags += ["--out", o]
     send = [y for x in r.get("send", []) for y in ("--send", os.path.join(top, x))]
     deps = r.get("deps", [])
-    if "deps" not in r and here != "only":  # by default a job gets the packages that are installed here; a fresh checkout has none
+    if "deps" not in r and here != "only" and not files:  # by default a job gets the packages that are installed here; a fresh checkout has none
         lacks = [x for x in dict.fromkeys((r.get("dir", "."), ".")) if os.path.exists(os.path.join(top, x, "package-lock.json")) and not os.path.isdir(os.path.join(top, x, "node_modules"))]
         if lacks[:1] == [r.get("dir")]: deps = [*dep_dirs(top), lacks[0]]
         elif lacks: say(f'no packages are installed in {", ".join(lacks)}, so the job gets none there. If it needs them, add "deps": {json.dumps(lacks)} to {a.name} in rack.json; if not, "deps": []')
     install_ = lambda ds, none: [y for x in ds for y in ("--deps", x)] or ["--no-deps"] * none
     argv = [sys.executable, me, *pre, *wait_, "--busy", busy, *flags, *send, *(["--here", here] if here else []), *(["--on", ",".join(on)] if on else []), *install_(deps, "deps" in r), "--", run_]; spec = None
     if hub():
-        common = os.path.realpath(os.path.join(top, git("-C", top, "rev-parse", "--git-common-dir")))
-        spec = {"hub": hub(), "here": here, "sha": sha, "repo": hashlib.sha256(common.encode()).hexdigest()[:12] + ".git", "out": r.get("out", []), "top": top, "direct": argv,
+        far = ("--box", "--folder"); there_ = [x for i, x in enumerate(flags) if x not in far and (not i or flags[i - 1] not in far)]
+        spec = {"hub": hub(), "here": here, "sha": sha, "repo": repo_name(top, files), "box": str(box) if box else None, "files": files, "out": r.get("out", []), "top": top, "direct": argv,
                 "home": [sys.executable, me, *pre, *(wait_ if here == "only" else ["--wait", "0"]), "--busy", busy, "--near", "70" if here == "first" else busy, *flags, *send, "--here", "only" if here == "only" else "try"], "run": run_,
-                "there": {"argv": [*pre, *wait_, "--busy", busy, *flags, *install_(deps or ([] if "deps" in r else dep_dirs(top)), True)], "machines": on, "home": here if on else None, "dir": r.get("dir", "."), "sha": sha, "run": run_}}
+                "there": {"argv": [*pre, *wait_, "--busy", busy, *there_, *install_(deps or ([] if "deps" in r or files else dep_dirs(top)), True)], "machines": on, "home": here if on else None, "dir": r.get("dir", "."), "sha": sha, "run": swapped(run_, top, given_.send, files)}}
         argv = [sys.executable, me, "_follow", d.name]
     cwd = os.path.join(top, r.get("dir", "."))
     store(d, id=d.name, name=a.name, by=asker(top), who=myself(), what=plain(os.environ.get("RACK_NOTE", "").strip() or r.get("about") or ""), project=project(top), on=places(r),
-          state="queued", host=None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None, spec=spec)
+          state="queued", host=None, tree=tree, sets=sets, prio=a.priority or r.get("priority", "normal"), max=r.get("max"), quiet=r.get("quiet"), submitted=time.time(), argv=argv, cwd=cwd, pid=None, spec=spec, box=str(box) if box else None)
     start_job(d); out(a, public(load(d)), d.name)
     return 0
 
 
 def start_job(d):
     """Its own process, which outlives the command that asked for it."""
-    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_job", d.name], stdin=subprocess.DEVNULL, stdout=open(d / "log", "ab"), stderr=subprocess.STDOUT, start_new_session=True, env=outside())
     store(d, when=lambda j: not j.get("home"), pid=p.pid)
     for old in sorted(JOBS.glob("*"))[:-200]:
         if (load(old) or {}).get("state") not in OPEN: tidy(load(old)); shutil.rmtree(old, ignore_errors=True)
@@ -1288,6 +1538,7 @@ def job_main(a):
         try: p.wait(20)
         except subprocess.TimeoutExpired: p.kill()
     store(d, when=lambda j: not j.get("home"), state=state, rc=rc, ended=time.time())
+    if j.get("box"): shutil.rmtree(j["box"], ignore_errors=True)
     if state == "cancelled": tidy(load(d))  # also when its owner took it home
     return rc
 
@@ -1544,6 +1795,7 @@ def follow(a):
             if load(d).get("host") == HERE and time.time() - told > 60: tell("running"); told = time.time()
         if load(d).get("host") != HERE and not (s["here"] == "only"): return None
         tell("passed" if rc == 0 else "failed", rc); return rc
+    if s.get("box"): aim(s["box"], s["top"], s["files"])
     def tell(state, rc=None): hub_call(h, "_tell", data=json.dumps({**card, "state": state, "rc": rc}).encode(), timeout=20)
     try:
         if s["here"] == "only": return home(False)
@@ -1578,9 +1830,10 @@ def follow(a):
         if now["state"] in ("lost", "cancelled"): say(f"{now['state']} on {h}")
         if s["out"] and now["host"]:
             p = subprocess.Popen([*SSH, h, f"~/.local/bin/rack _results {shlex.quote(hid)}"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-            t = subprocess.run(["tar", "-xf", "-", "-C", s["top"]], stdin=p.stdout); p.stdout.close()
+            fine = unpack(p.stdout, s["top"], j["id"], s["box"]) if s.get("files") else not subprocess.run(["tar", "-xf", "-", "-C", s["top"]], stdin=p.stdout).returncode; p.stdout.close()
             if p.wait() == 3: say("no files under `out` came back")
-            elif p.returncode or t.returncode: say(f"could not copy the results from {h}"); rc = rc or 74
+            elif s.get("files") and not p.returncode: rc = rc or (0 if fine else 74)
+            elif p.returncode or not fine: say(f"could not copy the results from {h}"); rc = rc or 74
             else: say("build/test output copied back")
         hub_call(h, "_drop", hid); return rc
     except KeyboardInterrupt:
@@ -1614,7 +1867,7 @@ def accept(a):
     d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); src = d.resolve() / "src"
     subprocess.run(["git", "-C", bare, "worktree", "prune"]); shutil.rmtree(src, ignore_errors=True)
     if subprocess.run(["git", "-C", bare, "worktree", "add", "-q", "-f", "--detach", src, o["sha"]], stdout=sys.stderr).returncode: return 1
-    subprocess.run(["git", "-C", bare, "update-ref", "refs/rack/keep", o["sha"]])  # stays when the job's own ref goes: the next job then sends only what is new
+    if not bare.name.startswith("plain-") and subprocess.run(["git", "-C", bare, "cat-file", "-e", o["sha"] + ":.rack-in"], capture_output=True).returncode: subprocess.run(["git", "-C", bare, "update-ref", "refs/rack/keep", o["sha"]])  # stays when the job's own ref goes: the next job then sends only what is new
     argv = [sys.executable, os.path.abspath(__file__), *o["argv"], "--on", ",".join(o["machines"]), *(["--home", o["home"]] if o.get("home") else []), "--repo", bare.name, "--", o["run"]]
     store(d, **{k: o.get(k) for k in CARD}, state="queued", host=None, tree=o["sha"], sets=[], submitted=time.time(), argv=argv, cwd=str(src / o["dir"]), pid=None, src=str(src), bare=str(bare), sha=o["sha"])
     start_job(d); print("accepted"); return 0
@@ -1662,6 +1915,7 @@ def stop(a):
 def results(a):
     """Everything git ignores in the job's checkout: nothing runs there, so that is what came back from the machine."""
     src = load(hub_job(a.id))["src"]; names = subprocess.run(["git", "-C", src, "ls-files", "-z", "-o", "-i", "--exclude-standard"], capture_output=True, check=True).stdout
+    if load(hub_job(a.id))["bare"].rsplit("/", 1)[-1].startswith("plain-"): names += subprocess.run(["git", "-C", src, "ls-files", "-z", "-m"], capture_output=True, check=True).stdout
     if not names: sys.stdout.buffer.write(b"\0" * 10240); return 3  # an empty archive
     with tempfile.NamedTemporaryFile() as f:
         f.write(names); f.flush(); return subprocess.run(["tar", "-cf", "-", "-C", src, "--null", "-T", f.name]).returncode
@@ -1671,6 +1925,7 @@ def tidy(j):
     """The code and the results of a job go, the record and the log stay."""
     if not j or not j.get("src") or not os.path.exists(j["src"]): return
     subprocess.run(["git", "-C", j["bare"], "worktree", "remove", "--force", j["src"]], stderr=subprocess.DEVNULL); shutil.rmtree(j["src"], ignore_errors=True)
+    subprocess.run(["sh", "-c", FORGET, "rack", "none", os.path.basename(j["bare"]), j["sha"]], capture_output=True)
     subprocess.run(["git", "-C", j["bare"], "update-ref", "-d", f"refs/rack/{j['sha']}"], stderr=subprocess.DEVNULL)
 
 
@@ -1768,7 +2023,7 @@ def github_jobs():
 
 
 def where(a):
-    top = git("rev-parse", "--show-toplevel"); routes = routes_of(top)
+    top = home_of()[0]; routes = routes_of(top)
     if a.name not in routes: sys.exit(f"rack: no job '{a.name}'. Known: {', '.join(routes)}")
     r = routes[a.name]
     rows = []; lim = argparse.Namespace(busy=r.get("busy", 90), disk=r.get("disk", a.disk), mem=r.get("mem", a.mem))
@@ -2016,8 +2271,11 @@ def main():
     u.add_argument("--alone", action="store_true", help=argparse.SUPPRESS); u.add_argument("--shared", action="store_true", help=argparse.SUPPRESS)
     for k in ("--sha", "--repo", "--claim"): u.add_argument(k, help=argparse.SUPPRESS)
     u.add_argument("--deps", action="append", help="folder with package-lock.json to install first (default: those installed here)")
-    u.add_argument("--send", action="append", default=[], help="git-ignored file the job needs")
-    u.add_argument("--out", action="append", default=[], help="extra ignored path to copy back")
+    u.add_argument("--send", action="append", default=[], metavar="PATH", help="file or folder the job needs and git doesn't have: ignored, outside the repo, or in a folder that is no repo")
+    u.add_argument("--folder", help="treat this folder as no git repo: only what --send names travels")
+    u.add_argument("--rerun", action="store_true", help="safe to run twice: when the machine goes off in the middle, start again elsewhere")
+    u.add_argument("--box", help=argparse.SUPPRESS)
+    u.add_argument("--out", action="append", default=[], help="extra ignored path to copy back; in a folder that is no git repo: copy back only this")
     u.add_argument("--no-deps", action="store_true", help="install nothing first")
     u.add_argument("--only-out", action="store_true", help="copy back only the --out paths, no other file")
     u.add_argument("command", nargs=argparse.REMAINDER)

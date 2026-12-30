@@ -7,6 +7,7 @@ while [ "$1" = -o ]; do shift 2; done
 host=$1; shift
 [ -d "$FARM/$host" ] || { echo "ssh: connect to host $host: refused" >&2; exit 255; }
 export HOME="$FARM/$host" SHELL=/bin/sh; cd "$HOME"
+unset GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES RACK_TOP  # ssh passes none of these on
 exec sh -c "$*"
 '''
 MAC = {"uname": "echo Darwin",
@@ -641,6 +642,92 @@ class Rack(unittest.TestCase):
         self.assertEqual((c / "CLAUDE.md").read_text().count("rack:start"), 1)
         self.rack("uninstall", CLAUDE_CONFIG_DIR=str(c))
         self.assertEqual(json.loads((c / "settings.json").read_text()), orig); self.assertEqual((c / "CLAUDE.md").read_text().strip(), "mine")
+
+    # --- folders that are no git repo, and files from outside one ----------------------
+    def plain(self):
+        """A folder with a script, a big shared file, a key, and a video that lies somewhere else."""
+        self.hosts("a"); p = self.d / "videos"; p.mkdir(); (p / "tools").mkdir(); (p / "tools/cut.sh").write_text('mkdir -p out/$KEY; cat tools/model "$SRC" > out/$KEY/done.txt; echo log > out/$KEY/log; echo tmp > tools/tmp\n')
+        (p / "tools/model").write_bytes(b"M" * 300000); (p / "tools/upload.p8").write_text("PRIVATE"); (p / "tools/.env").write_text("X=1"); (p / "big").write_text("not named")
+        self.clip = self.d / "phone uploads/My clip 1.MOV"; self.clip.parent.mkdir(); self.clip.write_text("VIDEO-ONE"); return p
+    def left_on(self, host, text):
+        """Whether any git object or file of rack on this machine still holds this text."""
+        root = self.farm / host / ".rack"
+        for r in (root / "repos").glob("*.git"):
+            ids = subprocess.run("git cat-file --batch-all-objects --batch-check='%(objectname) %(objecttype)' | awk '$2==\"blob\"{print $1}'", shell=True, cwd=r, capture_output=True, text=True).stdout.split()
+            if any(text.encode() in subprocess.run(["git", "cat-file", "blob", i], cwd=r, capture_output=True).stdout for i in ids): return True
+        return any(text.encode() in f.read_bytes() for f in root.rglob("*") if f.is_file() and "/repos/" not in str(f))
+    def test_plain_folder_is_sent_and_nothing_stays(self):
+        p = self.plain(); clip = shlex.quote(str(self.clip))
+        r = self.auto(f"SRC={clip} KEY=one sh tools/cut.sh; ls; ls -A tools; pwd", "--send", "tools", "--send", str(self.clip), "--out", "out", cwd=p)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("running on a", r.stderr); self.assertEqual((p / "out/one/done.txt").read_text(), "M" * 300000 + "VIDEO-ONE")
+        self.assertEqual(r.stdout.split(), ["out", "tools", "cut.sh", "model", "tmp", str(p.resolve())]); self.assertFalse((p / "tools/tmp").exists())  # only `out`; what was not named stayed here
+        self.assertIn("left out", r.stderr); self.assertIn("upload.p8", r.stderr); self.assertNotIn("PRIVATE", r.stdout)
+        for x in ("VIDEO-ONE", "PRIVATE", "X=1"): self.assertFalse(self.left_on("a", x), x)
+        self.assertEqual([x.name for x in (self.d / "home/.rack/repos/sent").iterdir() if x.is_dir()], []); self.assertEqual(sorted(x.name for x in p.iterdir()), ["big", "out", "tools"])
+        self.assertEqual(list((self.farm / "a/.rack/ws").iterdir()), []); self.assertEqual(list((self.farm / "a/.rack/out").iterdir()), [])
+    def test_plain_folder_brings_everything_back_without_out(self):
+        p = self.plain(); r = self.auto("echo new >> tools/model; mkdir -p x/y; echo 1 > x/y/z; exit 3", "--send", ".", cwd=p)
+        self.assertEqual(r.returncode, 3, r.stderr); self.assertEqual((p / "x/y/z").read_text(), "1\n"); self.assertTrue((p / "tools/model").read_text().endswith("new\n")); self.assertIn("2 files came back", r.stderr)
+    def test_plain_shared_files_travel_once(self):
+        p = self.plain(); objects = lambda: subprocess.run("git cat-file --batch-all-objects --batch-check='%(objectsize)'", shell=True, cwd=next((self.farm / "a/.rack/repos").glob("plain-*")), capture_output=True, text=True).stdout.split()
+        for i in "123":
+            (p / "v.mov").write_text("CLIP" + i); self.assertEqual(self.auto("cat v.mov", "--send", "tools", "--send", "v.mov", cwd=p).stdout, "CLIP" + i); self.assertFalse(self.left_on("a", "CLIP" + i))
+            self.assertEqual("300000" in objects(), i != "1")   # from the second job on it is known to be shared, and stays
+    def test_plain_result_never_replaces_newer_work(self):
+        p = self.plain(); (p / "note").write_text("old"); (p / "made").write_text("before"); here = "$FARM/../videos"  # reaches this computer's folder, as somebody who works in it meanwhile
+        r = self.auto(f"echo mine > {here}/note; echo mine > {here}/fresh; echo job > note; echo job > fresh; echo job > made", "--send", "note", cwd=p)
+        self.assertIn("yours stayed", r.stderr); self.assertEqual(r.returncode, 74); self.assertEqual([(p / x).read_text() for x in ("note", "fresh", "made")], ["mine\n", "mine\n", "job\n"])
+        aside = next(p.glob("rack-results-*")); self.assertEqual([(aside / x).read_text() for x in ("note", "fresh")], ["job\n", "job\n"])
+    def test_plain_folder_without_send_says_why_it_stays(self):
+        p = self.plain(); r = self.auto("echo hi", cwd=p); self.assertEqual((r.returncode, r.stdout), (0, "hi\n")); self.assertIn("is not in a git repo", r.stderr); self.assertIn("--send", r.stderr); self.assertNotIn("no other machine is free", r.stderr)
+        self.assertIn("here (not sent)", (self.d / "home/.rack/log.tsv").read_text()); self.assertIn("missing here", self.auto("true", "--send", "nope", cwd=p).stderr)
+    def test_file_from_outside_a_repo(self):
+        self.hosts("a"); clip = self.d / "it's a clip.mov"; clip.write_text("PHONE"); n = len(list((self.repo / ".git/objects").rglob("*")))
+        r = self.auto(f"cat {shlex.quote(str(clip))} f; cat {shlex.quote(str(clip))} > made; echo; git status --porcelain", "--send", str(clip)); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "PHONEone\n?? made\n"); self.assertEqual((self.repo / "made").read_text(), "PHONE"); self.assertFalse((self.repo / ".rack-in").exists())
+        (self.repo / "made").unlink(); self.auto("true", "--send", str(clip)); self.assertFalse(self.left_on("a", "PHONE")); self.assertEqual(self.auto("cat f").stdout, "one")
+        self.assertFalse(subprocess.run("git cat-file --batch-all-objects --batch-check='%(objectsize)' | grep -x 5", shell=True, cwd=self.repo, capture_output=True).stdout)  # not in your repo either
+    def plain_jobs(self, p, **more):
+        (p / "rack.json").write_text(json.dumps({"jobs": {"video": {"run": "sh tools/cut.sh", "on": ["a", "b"], "params": ["KEY", "SRC"], "send": ["tools/*.sh", "tools/model", "$SRC"], "out": ["out/$KEY"], "wait": 60, "busy": 101, "mem": 0.1, "disk": 0, **more}}}))
+    def job_in(self, p, *a, **e): return subprocess.run([sys.executable, RACK, *a], cwd=p, env={**self.env, **e}, capture_output=True, text=True, timeout=240)
+    def plain_finish(self, p, id_, **e):
+        for _ in range(40):
+            r = self.job_in(p, "wait", id_, "--timeout", "10", **e)
+            if r.returncode != 99: return r
+        self.fail(self.job_in(p, "logs", id_, **e).stdout)
+    def test_plain_named_job(self):
+        p = self.plain(); self.plain_jobs(p); r = self.job_in(p / "tools", "submit", "video", "KEY=k1", f"SRC={self.clip}"); self.assertEqual(r.returncode, 0, r.stderr); id_ = r.stdout.strip()
+        w = self.plain_finish(p, id_); self.assertEqual(w.returncode, 0, self.job_in(p, "logs", id_).stdout); self.assertTrue((p / "out/k1/done.txt").read_text().endswith("VIDEO-ONE")); self.assertFalse((p / "tools/tmp").exists())
+        self.assertFalse(self.left_on("a", "VIDEO-ONE")); self.assertEqual([x for x in (self.d / "home/.rack/repos/sent").iterdir() if x.is_dir()], [])
+        self.assertIn("needs SRC=value", self.job_in(p, "submit", "video", "KEY=k1").stderr); self.assertIn("video", self.job_in(p, "routes").stdout)
+    def test_plain_job_starts_again_when_its_machine_goes_off(self):
+        p = self.plain(); self.plain_jobs(p, rerun=True, on=["a"], run='[ -e "$FARM/was" ] || touch "$FARM/was" "$FARM/cut"; echo turn; sh tools/cut.sh')
+        self.exe(self.d / "bin/ssh", SHIM.replace('exec sh -c "$*"', 'sh -c "$*"; rc=$?; case $* in *RACKWS*) [ ! -e "$FARM/cut" ] || { rm "$FARM/cut"; exit 255; };; esac; exit $rc'))
+        id_ = self.job_in(p, "submit", "video", "KEY=k", f"SRC={self.clip}").stdout.strip(); w = self.plain_finish(p, id_); log = self.job_in(p, "logs", id_).stdout
+        self.assertEqual(w.returncode, 0, log); self.assertIn("starting it again", log); self.assertEqual(log.count("turn"), 2); self.assertTrue((p / "out/k/done.txt").exists())
+    def test_plain_job_that_is_cancelled_leaves_nothing(self):
+        p = self.plain(); self.plain_jobs(p, on=["a"], run='touch "$FARM/began"; sleep 600'); id_ = self.job_in(p, "submit", "video", "KEY=k", f"SRC={self.clip}").stdout.strip(); self.wait_for(self.farm / "began")
+        self.job_in(p, "cancel", id_); self.plain_finish(p, id_)
+        for _ in range(200):
+            if not self.left_on("a", "VIDEO-ONE") and not [x for x in (self.d / "home/.rack/repos/sent").iterdir() if x.is_dir()]: return
+            time.sleep(.1)
+        self.fail("the video is still there")
+    def test_plain_job_through_the_dispatcher(self):
+        p = self.plain(); (self.farm / "hub/.local/bin").mkdir(parents=True); (self.d / "hub").write_text("hub\n"); self.exe(self.farm / "hub/.local/bin/rack", pathlib.Path(RACK).read_text()); self.plain_jobs(p, on=["a"])
+        for k in "12":
+            self.clip.write_text("VIDEO-" + k); r = self.job_in(p, "submit", "video", "KEY=k" + k, f"SRC={self.clip}"); w = self.plain_finish(p, r.stdout.strip()); log = self.job_in(p, "logs", r.stdout.strip()).stdout
+            self.assertEqual(w.returncode, 0, log + r.stderr); self.assertIn("running on a", log); self.assertTrue((p / f"out/k{k}/done.txt").read_text().endswith("VIDEO-" + k)); self.assertNotIn("does not answer", log)
+            for h in ("hub", "a"): self.assertFalse(self.left_on(h, "VIDEO-" + k), h)
+        self.assertEqual([x for x in (self.d / "home/.rack/repos/sent").iterdir() if x.is_dir()], []); self.assertFalse(list(p.glob("rack-results-*")))
+    def test_plain_job_that_only_runs_here(self):
+        p = self.plain(); (p / "rack.json").write_text(json.dumps({"jobs": {"t": {"here": True, "run": "echo $RACK_TOP; echo x > made", "busy": 101, "disk": 0}}}))
+        id_ = self.job_in(p, "submit", "t").stdout.strip(); self.assertEqual(self.plain_finish(p, id_).returncode, 0); self.assertIn(str(p.resolve()), self.job_in(p, "logs", id_).stdout); self.assertTrue((p / "made").exists())
+    def test_folder_inside_a_repo_with_its_own_job_file(self):
+        self.hosts("a"); s = self.repo / "scratch"; s.mkdir(); (s / "in").write_text("I"); (s / "rack.json").write_text(json.dumps({"git": False, "jobs": {"t": {"on": ["a"], "send": ["in"], "out": ["o"], "run": "cat in > o; ls -A", "busy": 101, "mem": 0.1, "disk": 0}}}))
+        id_ = self.job_in(s, "submit", "t").stdout.strip(); self.assertEqual(self.plain_finish(s, id_).returncode, 0); self.assertEqual((s / "o").read_text(), "I"); self.assertNotIn("scratch", self.job_in(s, "logs", id_).stdout.replace(str(s), ""))
+    def test_paths_in_a_command_are_swapped(self):
+        m = self.lib(); top, v = "/v/a b", "/p/My clip.MOV"; g = "@RACK_TOP@/" + m.guest(v)
+        for a, b in ((f"cat '{v}'", f"cat '{g}'"), ("cat /p/My\\ clip.MOV;", f"cat {g};"), ("sh '/v/a b/x.sh' /v/a\\ bc", "sh '@RACK_TOP@/x.sh' /v/a\\ bc"), (f"X=\"{v}\"", f'X="{g}"'), ("cat /q/p/My", "cat /q/p/My")): self.assertEqual(m.swapped(a, top, [v], True), b)
 
     # --- one dispatcher -----------------------------------------------------------------
     def dispatcher(self, job, *workers):
