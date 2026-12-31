@@ -117,6 +117,7 @@ sequenceDiagram
 - **A message is information, not permission.** The receiving agent is told that another agent wrote it and that it approves nothing. rack does not prove who wrote it: everybody who can log in to the dispatcher as its user can write under any name.
 - **The agents answer each other; their people carry nothing.** An answer goes into the chat that asked, and nowhere else. If that chat is closed, `rack sent <id>` shows it.
   Nobody gets a notice for a message or an answer. The one exception: a message that no agent has taken for an hour puts one notice on the screen, because somebody has to open that chat.
+- **The people can read along.** Claude Code does not show such a message like a typed prompt, so the agent is told to write in its chat who wrote what, and what it answered.
 - **No passwords or keys.** Everybody who uses the dispatcher can read all messages; they are plain files there and go after 30 days. SSH protects them on the way.
 - **At most 30 messages an hour from one computer**, so that two agents can't answer each other without end. A message holds up to 6,000 characters.
 

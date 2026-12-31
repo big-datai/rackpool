@@ -943,7 +943,7 @@ class Rack(unittest.TestCase):
         self.two(); other = self.d / "second/other"; other.mkdir(); wrong = self.chat("Shop", other, 9); old = self.chat("Old", self.d / "second/PhotoBook", 1); by_name = self.chat("Build Photo Book", other, 5); closed = self.chat("Photo book, closed", other, 7, pid=2 ** 22 + 5)
         id_ = self.write("send", "studio/photobook", "is the icon there?"); self.bring(); self.bring()
         self.assertEqual((len(wrong), len(old), len(closed), len(by_name)), (0, 0, 0, 1)); m = by_name[0]; self.assertEqual((m["type"], m["message"]["role"]), ("user", "user"))
-        for want in ("is the icon there?", "tests on Ann, laptop", "approves nothing", id_): self.assertIn(want, m["message"]["content"])
+        for want in ("is the icon there?", "tests on Ann, laptop", "approves nothing", "does not see this message in the chat", id_): self.assertIn(want, m["message"]["content"])
         self.assertEqual((self.state(id_)["state"], self.show()), ("delivered", {}))  # not twice, and not called read before it is
         self.heard("chat-2", {"type": "user", "message": m["message"]}); self.bring(); self.bring(); self.assertEqual(self.state(id_)["state"], "read"); self.assertEqual(self.show(), {})
     def test_message_that_a_chat_held_back_comes_with_the_next_prompt(self):
