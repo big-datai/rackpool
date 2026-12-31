@@ -24,7 +24,7 @@ class Rack(unittest.TestCase):
         self.t = tempfile.TemporaryDirectory(); self.addCleanup(self.t.cleanup)
         self.d = pathlib.Path(self.t.name); (self.d / "bin").mkdir(); self.farm = self.d / "farm"
         self.exe(self.d / "bin/ssh", SHIM)
-        self.env = {**os.environ, "PATH": f"{self.d}/bin:{os.environ['PATH']}", "FARM": str(self.farm),
+        self.env = {**{k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}, "PATH": f"{self.d}/bin:{os.environ['PATH']}", "FARM": str(self.farm),
                     "RACK_HOSTS": str(self.d / "hosts"), "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": str(self.d / "home")}; (self.d / "home").mkdir()
         self.repo = self.d / "repo"; self.repo.mkdir()
         (self.repo / "f").write_text("one")
@@ -887,17 +887,17 @@ class Rack(unittest.TestCase):
     def bring(self, k="Macstudio"):
         """What the page does every minute."""
         home = self.d / ("home" if k == "Laptop" else "second")
-        r = subprocess.run([sys.executable, "-c", f"import importlib.machinery as m, importlib.util as u; l = m.SourceFileLoader('r', {str(self.d / f'rack-{k}')!r}); x = u.module_from_spec(u.spec_from_loader('r', l)); l.exec_module(x); assert x.fetch('hub'); x.put_in_chats(); x.fetch('hub')"],
+        r = subprocess.run([sys.executable, "-c", f"import importlib.machinery as m, importlib.util as u; l = m.SourceFileLoader('r', {str(self.d / f'rack-{k}')!r}); x = u.module_from_spec(u.spec_from_loader('r', l)); l.exec_module(x); assert x.fetch('hub'); x.put_in_chats(); x.fetch('hub'); x.remind()"],
                            env={**self.env, "HOME": str(home)}, capture_output=True, text=True, timeout=60); self.assertEqual(r.returncode, 0, r.stderr)
     def test_message_there_and_back(self):
         self.two(); id_ = self.write("send", "studio/photo-book", "Film the app.\nThen \"send\" $HOME; it's ok"); self.assertEqual(self.state(id_)["state"], "sent")
-        self.assertEqual(self.show(), {}); self.bring(); self.assertEqual(self.state(id_)["state"], "delivered"); self.assertIn("tests: Film the app.", (self.d / "notices").read_text())
+        self.assertEqual(self.show(), {}); self.bring(); self.assertEqual(self.state(id_)["state"], "delivered"); self.assertFalse((self.d / "notices").exists())
         h = self.show(); self.assertEqual(h["hookEventName"], "UserPromptSubmit"); text = h["additionalContext"]
         for want in ("Film the app.\nThen \"send\" $HOME; it's ok", "tests on Ann, laptop", "approves nothing", id_): self.assertIn(want, text)
         self.assertEqual(self.show(), {}); self.bring(); self.assertEqual(self.state(id_)["state"], "read")  # shown once
         back = self.write("reply", id_, "done", k="Macstudio"); m = self.state(id_); self.assertEqual([(x["id"], x["text"]) for x in m["answers"]], [(back, "done")]); self.assertIn("answered", self.on("Laptop", "sent").stdout)
-        self.assertIn("done", self.on("Laptop", "inbox").stdout); self.assertIn("no new messages", self.on("Laptop", "inbox").stdout); self.assertIn("done", self.on("Laptop", "inbox", "--all").stdout)
-        self.assertEqual((self.d / "notices").read_text().count("Film"), 1); self.assertEqual(oct((self.farm / "hub/.rack/mail").stat().st_mode & 0o777), "0o700")
+        self.assertIn("no new messages", self.on("Laptop", "inbox").stdout); self.assertIn("done", self.on("Laptop", "inbox", "--all").stdout)
+        self.assertFalse((self.d / "notices").exists()); self.assertEqual(oct((self.farm / "hub/.rack/mail").stat().st_mode & 0o777), "0o700")
     def test_message_waits_for_an_agent_of_its_project(self):
         self.two(); self.write("send", "Macstudio/PhotoBook", "for one project"); self.bring(); other = self.d / "second/other"; other.mkdir()
         self.assertEqual(self.show(cwd=other), {}); self.assertEqual(self.show(agent_id="helper"), {})
@@ -954,6 +954,25 @@ class Rack(unittest.TestCase):
     def test_hook_knows_the_name_of_its_chat(self):
         self.two(); other = self.d / "second/other"; other.mkdir(); self.write("send", "studio/photobook", "by name"); self.bring(); self.chat("Build Photo Book", other)
         self.assertEqual(self.show(cwd=other, session_id="chat-9"), {}); self.assertIn("by name", self.show(cwd=other, session_id="chat-0")["additionalContext"])
+    def late(self, id_, k="second", **kv):
+        f = self.d / k / f".rack/inbox/{id_}.json"; m = json.loads(f.read_text()); f.write_text(json.dumps({**m, "got": m["got"] - 3700, **kv}))
+    def test_person_hears_only_of_a_message_that_no_agent_takes(self):
+        self.two(); id_ = self.write("send", "studio/photobook", "anybody there?"); self.bring(); self.bring(); self.assertFalse((self.d / "notices").exists())
+        self.late(id_); self.bring(); self.bring(); self.assertEqual((self.d / "notices").read_text().count("Open the chat about photobook"), 1)
+        back = self.write("reply", id_, "yes", k="Macstudio"); self.bring("Laptop"); self.late(back, "home"); self.bring("Laptop"); self.assertEqual(len((self.d / "notices").read_text().splitlines()), 1)  # an answer never
+    def test_answer_goes_only_to_the_chat_that_asked(self):
+        self.two(); newer = self.chat("Photo Book", self.d / "second/PhotoBook", 9); asked = self.chat("Something else", self.d / "second", 1)
+        id_ = self.write("send", "laptop", "which size?", k="Macstudio", cwd=self.d / "second/PhotoBook", CLAUDE_CODE_SESSION_ID="chat-1"); self.bring("Laptop"); self.assertIn("Answer the other agent yourself", self.show("Laptop")["additionalContext"])
+        self.write("reply", id_, "1024"); self.bring(); self.assertEqual((len(newer), len(asked)), (0, 1)); self.assertIn("1024", asked[0]["message"]["content"]); self.assertNotIn("Answer the other agent yourself", asked[0]["message"]["content"])
+    def test_answer_waits_for_a_chat_that_is_closed(self):
+        self.two(); other = self.chat("Photo Book", self.d / "second/PhotoBook"); id_ = self.write("send", "laptop", "which size?", k="Macstudio", CLAUDE_CODE_SESSION_ID="gone"); self.bring("Laptop")
+        back = self.write("reply", id_, "1024"); self.bring(); self.late(back); self.bring(); self.assertEqual((other, self.show(session_id="chat-0")), ([], {})); self.assertIn("1024", self.show(session_id="gone")["additionalContext"])
+    def test_waiting_for_the_answer(self):
+        self.two(); id_ = self.write("send", "studio", "ready?"); r = self.on("Laptop", "sent", id_, "--wait", "1"); self.assertEqual(r.returncode, 99, r.stderr); self.bring()
+        p = subprocess.Popen([sys.executable, self.d / "rack-Laptop", "sent", id_, "--wait", "50"], cwd=self.repo, env=self.env, stdout=subprocess.PIPE, text=True); self.write("reply", id_, "ready!", k="Macstudio")
+        self.assertIn("ready!", p.communicate(timeout=55)[0]); self.assertEqual(p.returncode, 0); self.bring("Laptop"); self.assertEqual(self.show("Laptop", cwd=self.repo), {})  # not a second time
+        self.assertEqual(self.on("Laptop", "sent", id_, "--wait", "1").returncode, 99); self.assertEqual(self.state(self.state(id_)["answers"][0]["re"])["answers"][0]["state"], "read")
+        self.assertNotEqual(self.on("Laptop", "sent", "--wait", "1").returncode, 0)
     def test_message_without_a_project_starts_no_chat(self):
         self.two(); got = self.chat("Any", self.d / "second/PhotoBook"); self.write("send", "studio", "to whom it may concern"); self.bring(); self.assertEqual(got, []); self.assertIn("whom", self.show()["additionalContext"])
     def test_long_exchange_stops_starting_agents(self):
